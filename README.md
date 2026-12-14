@@ -17,9 +17,10 @@ When upgrading a fork-enabled setup, delete the `pr-preview-worker.yml` workflow
 
 ## Requirements
 
-- Runner needs `bash`, `curl`, `node` and `python` available.
-- Target repo must accept pushes to the configured branch.
+- Runner needs `bash`, `node` and `python` available.
+- Target repo branch must exist and be accessible with the configured token.
 - For GitHub Pages, the target branch/folder must be configured accordingly.
+- The token requires `contents: write` to push preview commits and `pull-requests: write` to update the sticky PR comment.
 
 ## Inputs
 
@@ -86,6 +87,12 @@ The QR code is generated locally during the workflow and deployed together with 
 ## Example workflow
 
 Copy [the example workflow](./examples/pr-preview.yml) and replace `REPLACE_WITH_RELEASE_COMMIT_SHA` with the full commit SHA of the action release you are using. For a separate preview repository, configure the target repository, Pages URL, and `PR_PREVIEW_TOKEN` secret. The token needs permission to write to the preview branch and update the pull request comment in the source repository.
+
+The example uses two independent jobs on clean runners. The build job runs without any secrets or write permissions. The publisher job retrieves the built output via an immutable, same-run artifact and runs the action with its write credentials. This separation ensures that untrusted PR code is never executed in the same job as the publication token.
+
+On a `closed` event the publisher job skips the artifact download and delegates cleanup directly to the action. The action removes the preview from the target branch via the GitHub API and updates the sticky PR comment.
+
+No third-party deploy or comment actions are required. All publication and cleanup use the GitHub REST and GraphQL APIs with signed commits.
 
 ## Security
 

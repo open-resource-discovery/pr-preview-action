@@ -5,7 +5,9 @@ on:
     types: [opened, reopened, synchronize, closed]
 
 jobs:
-  pr-preview:
+  build:
+    # Only run for same-repository pull requests. Forks cannot access
+    # write secrets and are automatically rejected by the publisher.
     if: github.event.pull_request.head.repo.id != null && github.event.pull_request.head.repo.id == github.event.repository.id
     runs-on: ubuntu-latest
     permissions:
@@ -13,6 +15,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event.action != 'closed'
         with:
           persist-credentials: false
 
@@ -29,6 +32,36 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Upload preview artifact
+        if: github.event.action != 'closed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-preview
+          path: build/
+          if-no-files-found: error
+          # Retain the artifact only for the duration of the PR workflow run.
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: |
+      always() &&
+      github.event.pull_request.head.repo.id != null &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      (needs.build.result == 'success' || github.event.action == 'closed')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Download preview artifact
+        if: github.event.action != 'closed'
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-preview
+          path: build/
 
       - name: PR preview
         uses: open-resource-discovery/pr-preview-action@REPLACE_WITH_RELEASE_COMMIT_SHA

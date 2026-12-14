@@ -26,7 +26,7 @@ class TestActionContract(unittest.TestCase):
         for needle in (
             "Wait for preview URL",
             "Wait for QR asset (public GitHub only)",
-            "Resolve QR code suffix",
+            "direct-preview.mjs",
         ):
             self.assertIn(needle, self.text)
 
@@ -41,10 +41,12 @@ class TestActionContract(unittest.TestCase):
 
     def test_keeps_ghes_qr_behavior(self) -> None:
         self.assertIn("github.server_url == 'https://github.com'", self.text)
-        self.assertIn(
-            "Keeping QR image in comment because access-controlled Pages may redirect the runner to login.",
-            self.text,
-        )
+
+    def test_no_third_party_deploy_or_comment_actions(self) -> None:
+        self.assertNotIn("JamesIves/github-pages-deploy-action", self.text)
+        self.assertNotIn("marocchino/sticky-pull-request-comment", self.text)
+        self.assertNotIn("persist-credentials: true", self.text)
+        self.assertNotIn("git push", self.text)
 
     def run_setup(self, event: str, head_repo_id: str, action: str) -> dict[str, str]:
         setup_step = self.text.split("    - name: Setup environment\n", 1)[1]

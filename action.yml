@@ -260,21 +260,33 @@ runs:
         BUILD_DIR: ${{ github.workspace }}/${{ steps.prepare.outputs.folder }}
       run: python "$GITHUB_ACTION_PATH/.internal-tools/generate_qr_svg.py" "$PREVIEW_URL" "$BUILD_DIR/pr-preview-qr.png"
 
-    - name: Deploy preview
+    - name: Publish preview (API)
+      id: publish
       if: steps.setup.outputs.deployment_action == 'deploy'
-      uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # v4
-      with:
-        token: ${{ inputs.token || github.token }}
-        repository-name: ${{ steps.setup.outputs.target_repo }}
-        branch: ${{ inputs.target-branch }}
-        folder: ${{ steps.prepare.outputs.folder }}
-        target-folder: ${{ steps.setup.outputs.preview_target_folder }}
-        # Remove stale files only inside this pull request's target folder.
-        clean: true
-        clean-exclude: "**/pr-[0-9]*/***"
-        # Preserve previews published concurrently by other repositories.
-        force: false
-        attempt-limit: 10
+      shell: bash
+      env:
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_GRAPHQL_URL: ${{ github.graphql_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+        HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        PR_NUMBER: ${{ steps.setup.outputs.pr_number }}
+        PR_ACTION: ${{ github.event.action }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        TARGET_REPOSITORY: ${{ steps.setup.outputs.target_repo }}
+        TARGET_BRANCH: ${{ inputs.target-branch }}
+        PREVIEW_PATH_PREFIX: ${{ inputs.preview-path-prefix }}
+        PAGES_BASE_URL: ${{ inputs.pages-base-url }}
+        COMMENT_HEADER: ${{ inputs.comment-header }}
+        COMMENT_TITLE: ${{ inputs.comment-title }}
+        COMMENT_FOOTER: ${{ inputs.comment-footer }}
+        QR_CODE: ${{ inputs.qr-code }}
+        INCLUDE_SEARCH_INDEXES: ${{ inputs.include-search-indexes }}
+        BUILD_DIR: ${{ github.workspace }}/${{ steps.prepare.outputs.folder }}
+        GITHUB_TOKEN: ${{ inputs.token || github.token }}
+        PUBLICATION_TOKEN: ${{ inputs.token || github.token }}
+        GITHUB_OUTPUT: ${{ github.output }}
+      run: node "$GITHUB_ACTION_PATH/.internal-tools/direct-preview.mjs"
 
     - name: Wait for preview URL
       if: steps.setup.outputs.deployment_action == 'deploy'
@@ -311,57 +323,6 @@ runs:
           --label "qr asset" \
           --expect png
 
-    - name: Resolve QR code suffix
-      id: asset_wait
-      if: steps.setup.outputs.deployment_action == 'deploy'
-      shell: bash
-      env:
-        DEFAULT_QR_CODE_SUFFIX: ${{ steps.setup.outputs.qr_code_suffix }}
-        QR_CODE_ENABLED: ${{ inputs.qr-code }}
-        PUBLIC_QR_CHECK_OUTCOME: ${{ steps.qr_health_public.outcome }}
-        SERVER_URL: ${{ github.server_url }}
-      run: |
-        set -euo pipefail
-
-        FINAL_QR_CODE_SUFFIX="$DEFAULT_QR_CODE_SUFFIX"
-
-        if [ "${QR_CODE_ENABLED:-false}" = "false" ]; then
-          FINAL_QR_CODE_SUFFIX=""
-        elif [ "$SERVER_URL" != "https://github.com" ]; then
-          echo "Skipping runner-side QR validation on non-public GitHub."
-          echo "Keeping QR image in comment because access-controlled Pages may redirect the runner to login."
-        elif [ "${PUBLIC_QR_CHECK_OUTCOME:-success}" != "success" ]; then
-          echo "Public QR health check did not pass. Continuing without QR image in comment."
-          FINAL_QR_CODE_SUFFIX=""
-        fi
-
-        {
-          echo "qr_code_suffix<<EOF"
-          printf '%s\n' "$FINAL_QR_CODE_SUFFIX"
-          echo "EOF"
-        } >> "$GITHUB_OUTPUT"
-
-    - name: Compute comment timestamp (UTC)
-      id: comment_time
-      if: steps.setup.outputs.deployment_action == 'deploy'
-      shell: bash
-      run: |
-        echo "utc=$(date -u '+%Y-%m-%d %H:%M UTC')" >> "$GITHUB_OUTPUT"
-
-    - name: Update sticky PR comment (deploy)
-      if: steps.setup.outputs.deployment_action == 'deploy'
-      uses: marocchino/sticky-pull-request-comment@ce9fea08e4be7d9049893dc16adce10d344b6b2c # v4.0.0
-      with:
-        header: ${{ inputs.comment-header }}
-        number: ${{ steps.setup.outputs.pr_number }}
-        message: |
-          | **${{ inputs.comment-title }}** |
-          | :---: |
-          | ${{ steps.asset_wait.outputs.qr_code_suffix }} 🚀 **View preview at:** <br> ${{ steps.setup.outputs.preview_url }} <br><br> |
-          | Built to branch [`${{ inputs.target-branch }}`](${{ github.server_url }}/${{ steps.setup.outputs.target_repo }}/tree/${{ inputs.target-branch }}) at ${{ steps.comment_time.outputs.utc }}. |
-          | ${{ inputs.comment-footer }} |
-        GITHUB_TOKEN: ${{ inputs.token || github.token }}
-
     - name: Remove prepared preview files
       if: always() && steps.prepare.outputs.folder != ''
       shell: bash
@@ -371,70 +332,29 @@ runs:
         cd "$GITHUB_WORKSPACE"
         rm -rf -- "$PREVIEW_DIR"
 
-    - name: Checkout target repo (remove)
-      if: steps.setup.outputs.deployment_action == 'remove'
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7; zizmor: ignore[artipacked] -- Remove-only path needs credentials for the later git push.
-      with:
-        repository: ${{ steps.setup.outputs.target_repo }}
-        ref: ${{ inputs.target-branch }}
-        token: ${{ inputs.token || github.token }}
-        fetch-depth: 0
-
-        persist-credentials: true
-    - name: Remove preview directory (remove)
+    - name: Remove preview and comment (API)
       if: steps.setup.outputs.deployment_action == 'remove'
       shell: bash
       env:
-        PREVIEW_DIR: ${{ steps.setup.outputs.preview_target_folder }}
-        TARGET_BRANCH: ${{ inputs.target-branch }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_GRAPHQL_URL: ${{ github.graphql_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+        HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
         PR_NUMBER: ${{ steps.setup.outputs.pr_number }}
-      run: |
-        set -euo pipefail
-
-        target_ref="refs/heads/$TARGET_BRANCH"
-        max_attempts=5
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git fetch --no-tags origin "$target_ref"
-
-        for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-          # Reapply the removal on the newest checkout so other previews stay intact.
-          git reset --hard FETCH_HEAD
-          starting_commit=$(git rev-parse HEAD)
-          git rm -rf --ignore-unmatch -- "$PREVIEW_DIR"
-          if git diff --cached --quiet -- "$PREVIEW_DIR"; then
-            exit 0
-          fi
-          git commit -m "chore: remove pr-preview ($PREVIEW_DIR) for PR #$PR_NUMBER on $TARGET_BRANCH"
-          if git push origin "HEAD:$target_ref"; then
-            exit 0
-          fi
-
-          git fetch --no-tags origin "$target_ref"
-          latest_commit=$(git rev-parse FETCH_HEAD)
-          if [[ "$latest_commit" == "$starting_commit" ]]; then
-            echo "Preview cleanup push failed without a concurrent target branch update" >&2
-            exit 1
-          fi
-        done
-
-        remaining=$(git ls-tree --name-only FETCH_HEAD -- "$PREVIEW_DIR")
-        if [[ -z "$remaining" ]]; then
-          exit 0
-        fi
-        echo "Preview cleanup could not be pushed after $max_attempts attempts" >&2
-        exit 1
-
-    - name: Update sticky PR comment (remove)
-      if: steps.setup.outputs.deployment_action == 'remove'
-      uses: marocchino/sticky-pull-request-comment@ce9fea08e4be7d9049893dc16adce10d344b6b2c # v4.0.0
-      with:
-        header: ${{ inputs.comment-header }}
-        number: ${{ steps.setup.outputs.pr_number }}
-        message: |
-          | **${{ inputs.comment-title }}** |
-          | :---: |
-          | 🗑️ This PR has been closed. The preview has been removed. |
-          | ${{ inputs.comment-footer }} |
-        recreate: true
+        PR_ACTION: ${{ github.event.action }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        TARGET_REPOSITORY: ${{ steps.setup.outputs.target_repo }}
+        TARGET_BRANCH: ${{ inputs.target-branch }}
+        PREVIEW_PATH_PREFIX: ${{ inputs.preview-path-prefix }}
+        PAGES_BASE_URL: ${{ inputs.pages-base-url }}
+        COMMENT_HEADER: ${{ inputs.comment-header }}
+        COMMENT_TITLE: ${{ inputs.comment-title }}
+        COMMENT_FOOTER: ${{ inputs.comment-footer }}
+        QR_CODE: ${{ inputs.qr-code }}
+        INCLUDE_SEARCH_INDEXES: ${{ inputs.include-search-indexes }}
+        BUILD_DIR: ${{ inputs.build-dir }}
         GITHUB_TOKEN: ${{ inputs.token || github.token }}
+        PUBLICATION_TOKEN: ${{ inputs.token || github.token }}
+        GITHUB_OUTPUT: ${{ github.output }}
+      run: node "$GITHUB_ACTION_PATH/.internal-tools/direct-preview.mjs"
