@@ -17,10 +17,10 @@ When upgrading a fork-enabled setup, delete the `pr-preview-worker.yml` workflow
 
 ## Requirements
 
-- Runner needs `bash`, `node` and `python` available.
+- Runner needs `bash`, `node` and `python3` available.
 - Target repo branch must exist and be accessible with the configured token.
 - For GitHub Pages, the target branch/folder must be configured accordingly.
-- The token requires `contents: write` to push preview commits and `pull-requests: write` to update the sticky PR comment.
+- The publishing job needs `pull-requests: write` for `github.token` in the source repository. The token used to publish and remove previews needs `contents: write` in the target repository.
 
 ## Inputs
 
@@ -28,7 +28,7 @@ When upgrading a fork-enabled setup, delete the `pr-preview-worker.yml` workflow
 | ---------------------- | -------- | ------------ | ---------------------------------------------------------------------------------------------------------------- |
 | build-dir              | no       | build        | Directory containing built output.                                                                               |
 | include-search-indexes | no       | false        | Publish generated search indexes and keep documentation search controls. Enable when testing search changes.     |
-| token                  | no       | GITHUB_TOKEN | Token used for API + deploy/remove (PAT recommended for cross-repo).                                             |
+| token                  | no       | GITHUB_TOKEN | Token for publishing and removing previews in the target repository.                                             |
 | target-repo            | no       |              | Repo hosting previews. If empty, deploys to the current repository.                                              |
 | target-branch          | no       | main         | Branch to deploy to.                                                                                             |
 | pages-base-url         | no       | ""           | Base URL used in the PR comment link.                                                                            |
@@ -86,7 +86,7 @@ The QR code is generated locally during the workflow and deployed together with 
 
 ## Example workflow
 
-Copy [the example workflow](./examples/pr-preview.yml) and replace `REPLACE_WITH_RELEASE_COMMIT_SHA` with the full commit SHA of the action release you are using. For a separate preview repository, configure the target repository, Pages URL, and `PR_PREVIEW_TOKEN` secret. The token needs permission to write to the preview branch and update the pull request comment in the source repository.
+Copy [the example workflow](./examples/pr-preview.yml) and replace `REPLACE_WITH_RELEASE_COMMIT_SHA` with the full commit SHA of the action release you are using. For a separate preview repository, configure the target repository, Pages URL, and `PR_PREVIEW_TOKEN` secret. Grant that token write access to the preview branch. PR comments always use the source repository's `github.token`.
 
 The example uses two independent jobs on clean runners. The build job runs without any secrets or write permissions. The publisher job retrieves the built output via an immutable, same-run artifact and runs the action with its write credentials. This separation ensures that untrusted PR code is never executed in the same job as the publication token.
 

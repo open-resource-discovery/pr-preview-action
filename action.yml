@@ -54,7 +54,7 @@ inputs:
     default: "false"
 
   token:
-    description: "Token used for API + deploy/cleanup (PAT recommended - falls back to GITHUB_TOKEN when not available)."
+    description: "Token used to publish or remove previews in the target repository. Defaults to github.token."
     required: false
     default: ""
 
@@ -176,7 +176,7 @@ runs:
       env:
         PREVIEW_URL: ${{ inputs.pages-base-url }}
         BUILD_DIR: ${{ inputs.build-dir }}
-      run: python "$GITHUB_ACTION_PATH/.internal-tools/generate_qr_svg.py" "$PREVIEW_URL" "$BUILD_DIR/pr-preview-qr.png"
+      run: python3 "$GITHUB_ACTION_PATH/.internal-tools/generate_qr_svg.py" "$PREVIEW_URL" "$BUILD_DIR/pr-preview-qr.png"
 
     - name: Setup environment
       if: inputs.mode == 'legacy'
@@ -214,9 +214,9 @@ runs:
             UMBRELLA_DIR="${GITHUB_REPOSITORY#*/}"
           fi
         fi
-        # Publication paths are evaluated by Git and the deploy action.
-        if ! [[ "$UMBRELLA_DIR" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] ||
-           [[ "/${UMBRELLA_DIR,,}/" =~ /(\.|\.\.|\.git)/ ]]; then
+        valid_path='^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
+        reserved_segment='/(\.|\.\.|\.[Gg][Ii][Tt])/'
+        if [[ ! $UMBRELLA_DIR =~ $valid_path || "/$UMBRELLA_DIR/" =~ $reserved_segment ]]; then
           echo "umbrella-dir must be a relative directory within the target repository" >&2; exit 1
         fi
         if [[ "$PAGES_BASE_URL" == *$'\n'* || "$PAGES_BASE_URL" == *$'\r'* ]]; then
@@ -230,8 +230,9 @@ runs:
           echo "pr_number=$PR_NUMBER"
           echo "target_repo=$TARGET_REPO"
           echo "preview_target_folder=$folder"
+          echo "umbrella_dir=$UMBRELLA_DIR"
           echo "preview_url=$url"
-          python "$GITHUB_ACTION_PATH/.internal-tools/resolve_qr_comment.py" \
+          python3 "$GITHUB_ACTION_PATH/.internal-tools/resolve_qr_comment.py" \
             --server-url "$GITHUB_SERVER_URL" --current-repo "$GITHUB_REPOSITORY" \
             --target-repo "$TARGET_REPO" --target-branch "$TARGET_BRANCH" \
             --preview-target-folder "$folder" --preview-url "$url" --qr-enabled "$QR_ENABLED"
@@ -258,7 +259,7 @@ runs:
       env:
         PREVIEW_URL: ${{ steps.setup.outputs.preview_url }}
         BUILD_DIR: ${{ github.workspace }}/${{ steps.prepare.outputs.folder }}
-      run: python "$GITHUB_ACTION_PATH/.internal-tools/generate_qr_svg.py" "$PREVIEW_URL" "$BUILD_DIR/pr-preview-qr.png"
+      run: python3 "$GITHUB_ACTION_PATH/.internal-tools/generate_qr_svg.py" "$PREVIEW_URL" "$BUILD_DIR/pr-preview-qr.png"
 
     - name: Publish preview (API)
       id: publish
@@ -275,21 +276,16 @@ runs:
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         TARGET_REPOSITORY: ${{ steps.setup.outputs.target_repo }}
         TARGET_BRANCH: ${{ inputs.target-branch }}
-        PREVIEW_PATH_PREFIX: ${{ inputs.preview-path-prefix }}
+        PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}
         PAGES_BASE_URL: ${{ inputs.pages-base-url }}
-        COMMENT_HEADER: ${{ inputs.comment-header }}
-        COMMENT_TITLE: ${{ inputs.comment-title }}
-        COMMENT_FOOTER: ${{ inputs.comment-footer }}
-        QR_CODE: ${{ inputs.qr-code }}
-        INCLUDE_SEARCH_INDEXES: ${{ inputs.include-search-indexes }}
         BUILD_DIR: ${{ github.workspace }}/${{ steps.prepare.outputs.folder }}
-        GITHUB_TOKEN: ${{ inputs.token || github.token }}
+        GITHUB_TOKEN: ${{ github.token }}
         PUBLICATION_TOKEN: ${{ inputs.token || github.token }}
-        GITHUB_OUTPUT: ${{ github.output }}
+        DIRECT_PREVIEW_PHASE: publish
       run: node "$GITHUB_ACTION_PATH/.internal-tools/direct-preview.mjs"
 
     - name: Wait for preview URL
-      if: steps.setup.outputs.deployment_action == 'deploy'
+      if: steps.publish.outputs.published == 'true'
       shell: bash
       env:
         URL: ${{ steps.setup.outputs.preview_url }}
@@ -298,7 +294,7 @@ runs:
       run: |
         set -euo pipefail
 
-        python "$GITHUB_ACTION_PATH/.internal-tools/wait_for_asset.py" \
+        python3 "$GITHUB_ACTION_PATH/.internal-tools/wait_for_asset.py" \
           --url "$URL" \
           --attempts "$ATTEMPTS" \
           --interval-seconds "$INTERVAL" \
@@ -306,7 +302,7 @@ runs:
 
     - name: Wait for QR asset (public GitHub only)
       id: qr_health_public
-      if: steps.setup.outputs.deployment_action == 'deploy' && inputs.qr-code != 'false' && github.server_url == 'https://github.com'
+      if: steps.publish.outputs.published == 'true' && inputs.qr-code != 'false' && github.server_url == 'https://github.com'
       continue-on-error: true
       shell: bash
       env:
@@ -316,12 +312,35 @@ runs:
       run: |
         set -euo pipefail
 
-        python "$GITHUB_ACTION_PATH/.internal-tools/wait_for_asset.py" \
+        python3 "$GITHUB_ACTION_PATH/.internal-tools/wait_for_asset.py" \
           --url "$URL" \
           --attempts "$ATTEMPTS" \
           --interval-seconds "$INTERVAL" \
           --label "qr asset" \
           --expect png
+
+    - name: Post or update PR comment (API)
+      if: steps.publish.outputs.published == 'true'
+      shell: bash
+      env:
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_GRAPHQL_URL: ${{ github.graphql_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+        HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        PR_NUMBER: ${{ steps.setup.outputs.pr_number }}
+        PR_ACTION: ${{ github.event.action }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}
+        PAGES_BASE_URL: ${{ inputs.pages-base-url }}
+        COMMENT_HEADER: ${{ inputs.comment-header }}
+        COMMENT_TITLE: ${{ inputs.comment-title }}
+        COMMENT_FOOTER: ${{ inputs.comment-footer }}
+        QR_CODE: ${{ inputs.qr-code }}
+        QR_COMMENT_SUFFIX: ${{ (github.server_url != 'https://github.com' || steps.qr_health_public.outcome == 'success') && steps.setup.outputs.qr_code_suffix || '' }}
+        GITHUB_TOKEN: ${{ github.token }}
+        DIRECT_PREVIEW_PHASE: comment
+      run: node "$GITHUB_ACTION_PATH/.internal-tools/direct-preview.mjs"
 
     - name: Remove prepared preview files
       if: always() && steps.prepare.outputs.folder != ''
@@ -346,15 +365,10 @@ runs:
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         TARGET_REPOSITORY: ${{ steps.setup.outputs.target_repo }}
         TARGET_BRANCH: ${{ inputs.target-branch }}
-        PREVIEW_PATH_PREFIX: ${{ inputs.preview-path-prefix }}
+        PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}
         PAGES_BASE_URL: ${{ inputs.pages-base-url }}
         COMMENT_HEADER: ${{ inputs.comment-header }}
         COMMENT_TITLE: ${{ inputs.comment-title }}
-        COMMENT_FOOTER: ${{ inputs.comment-footer }}
-        QR_CODE: ${{ inputs.qr-code }}
-        INCLUDE_SEARCH_INDEXES: ${{ inputs.include-search-indexes }}
-        BUILD_DIR: ${{ inputs.build-dir }}
-        GITHUB_TOKEN: ${{ inputs.token || github.token }}
+        GITHUB_TOKEN: ${{ github.token }}
         PUBLICATION_TOKEN: ${{ inputs.token || github.token }}
-        GITHUB_OUTPUT: ${{ github.output }}
       run: node "$GITHUB_ACTION_PATH/.internal-tools/direct-preview.mjs"
