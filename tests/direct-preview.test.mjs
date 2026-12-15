@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, writeFile, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
   loadDirectConfig,
   readBuildDirectory,
-  createCommentClient,
   upsertDirectComment,
   runDirectPreview,
 } from "../.internal-tools/direct-preview.mjs";
@@ -180,6 +179,9 @@ function makeApiMock({ exists = false, prState = "open", prHeadSha = SHA, stale 
       const sha = commits.length ? "b".repeat(40) : SHA;
       return new Response(JSON.stringify({ object: { sha } }));
     }
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
     if (method === "GET" && urlStr.includes("/git/commits/")) {
       return new Response(JSON.stringify({ tree: { sha: "c".repeat(40) } }));
     }
@@ -230,23 +232,12 @@ function makeApiMock({ exists = false, prState = "open", prHeadSha = SHA, stale 
 
 function makeConfig(overrides = {}) {
   return {
-    apiUrl: "https://api.github.com",
-    graphqlUrl: "https://api.github.com/graphql",
-    sourceRepository: "org/repo",
-    targetRepository: "org/pages",
-    token: "fixture-publication-token",
-    sourceToken: "fixture-source-token",
-    prNumber: "5",
-    prAction: "synchronize",
-    headSha: SHA,
-    branch: "main",
-    pathPrefix: "",
-    pagesBaseUrl: "https://org.github.io/pages",
-    commentHeader: "pr-preview",
-    commentTitle: "PR Preview",
-    commentFooter: "",
-    qr: true,
-    includeSearchIndexes: false,
+    ...loadDirectConfig({
+      ...BASE_ENV,
+      TARGET_REPOSITORY: "org/pages",
+      PAGES_BASE_URL: "https://org.github.io/pages",
+      PUBLICATION_TOKEN: "fixture-publication-token",
+    }),
     ...overrides,
   };
 }
@@ -277,7 +268,7 @@ test("deploy: updates existing comment instead of creating duplicate", async () 
     mock.comments.push({
       id: 99,
       body: "<!-- pr-preview -->\nOld preview content",
-      user: { type: "Bot", login: "github-actions[bot]" },
+      user: { id: 41898282, type: "Bot", login: "github-actions[bot]" },
     });
     const config = makeConfig({ buildDir: dir });
     await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
@@ -288,16 +279,15 @@ test("deploy: updates existing comment instead of creating duplicate", async () 
   }
 });
 
-test("deploy: includes QR code if PNG magic bytes match", async () => {
+test("deploy: includes QR suffix in comment when qrCommentSuffix is provided", async () => {
   const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
   try {
     await writeFile(join(dir, "index.html"), "<html></html>");
-    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
-    await writeFile(join(dir, "pr-preview-qr.png"), pngBytes);
     const mock = makeApiMock();
-    const config = makeConfig({ buildDir: dir, qr: true });
+    const qrSuffix = '<img src="https://org.github.io/pages/pr-5/pr-preview-qr.png" alt="QR" width="100">';
+    const config = makeConfig({ buildDir: dir, qr: true, qrCommentSuffix: qrSuffix });
     await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
-    assert.ok(mock.comments[0].body.includes("pr-preview-qr.png"), "QR code included in comment");
+    assert.ok(mock.comments[0].body.includes("pr-preview-qr.png"), "QR code included in comment via qrCommentSuffix");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -325,7 +315,7 @@ test("cleanup: removes preview and updates comment", async () => {
     mock.comments.push({
       id: 1,
       body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/pr-5/",
-      user: { type: "Bot", login: "github-actions[bot]" },
+      user: { id: 41898282, type: "Bot", login: "github-actions[bot]" },
     });
     const config = makeConfig({ buildDir: dir, prAction: "closed" });
     const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
@@ -412,25 +402,279 @@ test("respects custom pathPrefix in comment URL and publication path", async () 
   }
 });
 
-test("upsertDirectComment: matches bot comments by marker not by exact login", async () => {
+test("upsertDirectComment: foreign bot with marker is not reused (own ID required)", async () => {
+  // A different bot (id 10) posted a comment with our marker.
+  // The caller is github-actions[bot] (id 41898282).
+  // The foreign bot's comment must NOT be patched — a new POST must occur.
   const config = makeConfig({ prNumber: "5", commentHeader: "my-preview" });
   const comments = [
-    { id: 10, body: "<!-- my-preview -->\nOld body", user: { type: "Bot", login: "other-bot[bot]" } },
-    { id: 11, body: "some other comment", user: { type: "User", login: "human" } },
+    { id: 10, body: "<!-- my-preview -->\nForeign bot body", user: { id: 10, type: "Bot", login: "other-bot[bot]" } },
+    { id: 11, body: "some other comment", user: { id: 99, type: "User", login: "human" } },
   ];
   const patchedIds = [];
+  let postCalled = false;
   const fetchImpl = async (url, options) => {
     const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
     if (method === "GET") return new Response(JSON.stringify(comments));
     if (method === "PATCH") {
-      patchedIds.push(Number(url.toString().split("/comments/")[1]));
+      patchedIds.push(Number(urlStr.split("/comments/")[1]));
       return new Response(JSON.stringify({}));
+    }
+    if (method === "POST") {
+      postCalled = true;
+      return new Response(JSON.stringify({ id: 20 }));
     }
     return new Response(JSON.stringify({}));
   };
   await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
-  assert.equal(patchedIds.length, 1, "patched one comment");
-  assert.equal(patchedIds[0], 10, "patched the correct comment by marker");
+  assert.equal(patchedIds.length, 0, "must not patch a foreign bot's comment");
+  assert.ok(postCalled, "must create a new comment when only foreign bots are present");
+});
+
+test("upsertDirectComment: own comment by ID is reused even when foreign bot comment comes first", async () => {
+  // Foreign bot (id 12) comment appears before own (id 11 = actions-bot id 41898282).
+  // Only comment 11 must receive a PATCH; comment 12 must be untouched.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview" });
+  const ownId = 41898282;
+  const comments = [
+    { id: 12, body: "<!-- pr-preview -->\nForeign first", user: { id: 12, type: "Bot", login: "other-bot[bot]" } },
+    {
+      id: 11,
+      body: "<!-- pr-preview -->\nOwn second",
+      user: { id: ownId, type: "Bot", login: "github-actions[bot]" },
+    },
+  ];
+  const patchedIds = [];
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: ownId, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify(comments));
+    if (method === "PATCH") {
+      patchedIds.push(Number(urlStr.split("/comments/")[1]));
+      return new Response(JSON.stringify({}));
+    }
+    if (method === "POST") throw new Error("Must not create duplicate comment");
+    return new Response(JSON.stringify({}));
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.equal(patchedIds.length, 1, "must patch exactly one comment");
+  assert.equal(patchedIds[0], 11, "must patch the own comment (id 11), not the foreign one (id 12)");
+});
+
+test("upsertDirectComment: own comment by ID is reused when it appears before foreign bot comment", async () => {
+  // Reverse order: own (id 11) before foreign (id 12). Same expectation.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview" });
+  const ownId = 41898282;
+  const comments = [
+    {
+      id: 11,
+      body: "<!-- pr-preview -->\nOwn first",
+      user: { id: ownId, type: "Bot", login: "github-actions[bot]" },
+    },
+    { id: 12, body: "<!-- pr-preview -->\nForeign second", user: { id: 12, type: "Bot", login: "other-bot[bot]" } },
+  ];
+  const patchedIds = [];
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: ownId, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify(comments));
+    if (method === "PATCH") {
+      patchedIds.push(Number(urlStr.split("/comments/")[1]));
+      return new Response(JSON.stringify({}));
+    }
+    if (method === "POST") throw new Error("Must not create duplicate comment");
+    return new Response(JSON.stringify({}));
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.equal(patchedIds.length, 1, "must patch exactly one comment");
+  assert.equal(patchedIds[0], 11, "must patch the own comment (id 11), not the foreign one (id 12)");
+});
+
+for (const publicationToken of [BASE_ENV.GITHUB_TOKEN, "fixture-target-pat"]) {
+  test(`Actions comments survive a /user 403 with ${publicationToken} for publication`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, "index.html"), "preview");
+    const env = { ...BASE_ENV, BUILD_DIR: dir, TARGET_REPOSITORY: "org/pages", PUBLICATION_TOKEN: publicationToken };
+    const open = makeApiMock();
+    const closed = makeApiMock({ exists: true, prState: "closed" });
+    const foreign = { id: 12, body: "<!-- pr-preview -->", user: { type: "Bot", login: "other[bot]" } };
+    open.comments.push(structuredClone(foreign));
+    const writes = [];
+    const wrongToken = [];
+    async function run(phase, close = false) {
+      const config = loadDirectConfig({
+        ...env,
+        DIRECT_PREVIEW_PHASE: phase,
+        PR_ACTION: close ? "closed" : "synchronize",
+      });
+      const fetchImpl = async (url, opts) => {
+        const path = new URL(url).pathname;
+        const target = path === "/graphql" || path.startsWith("/repos/org/pages/git/");
+        if (opts.headers.authorization !== "Bearer " + (target ? publicationToken : BASE_ENV.GITHUB_TOKEN))
+          wrongToken.push(path);
+        if (path === "/user") return new Response(null, { status: 403 });
+        if (!target && opts.method !== "GET") writes.push(opts.method + " " + path);
+        return (close ? closed : open).fetchImpl(url, opts);
+      };
+      await runDirectPreview(config, { fetchImpl, log: () => {} });
+    }
+    await run("publish");
+    assert.equal(open.commits.length, 1);
+    assert.deepEqual(writes, []);
+    await run("comment");
+    assert.deepEqual(writes, ["POST /repos/org/repo/issues/5/comments"]);
+    await run("comment");
+    closed.comments.push(...open.comments);
+    await run("all", true);
+    assert.equal(closed.commits.length, 1);
+    assert.deepEqual(writes.slice(1), Array(2).fill("PATCH /repos/org/repo/issues/comments/1"));
+    assert.deepEqual(wrongToken, []);
+    assert.deepEqual(closed.comments[0], foreign);
+    assert.match(closed.comments[1].body, /removed/);
+  });
+}
+
+for (const status of [401, 403, 500]) {
+  test(`PAT-only source skips writes on /user HTTP ${status}`, async () => {
+    const config = loadDirectConfig({ ...BASE_ENV, GITHUB_TOKEN: "", PUBLICATION_TOKEN: "fixture-pat" });
+    const calls = [];
+    const fetchImpl = async (url, { method }) => {
+      calls.push(method + " " + new URL(url).pathname);
+      return new Response(null, { status });
+    };
+    assert.equal(await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl), null);
+    assert.deepEqual(calls, ["GET /user"]);
+  });
+}
+
+test("runDirectPreview: phase=publish does not post a comment (comment deferred to comment step)", async () => {
+  // phase=publish is set by the action.yml Publish step. It must NOT create
+  // a comment — the comment step runs later after the wait steps.
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    await writeFile(join(dir, "index.html"), "<html></html>");
+    const mock = makeApiMock();
+    const config = makeConfig({ buildDir: dir, phase: "publish", outputFile: join(dir, "outputs") });
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.ok(!result.skipped, "phase=publish: should not skip");
+    assert.match(await readFile(config.outputFile, "utf8"), /^published=true$/m);
+    assert.equal(mock.comments.length, 0, "phase=publish: must not create a comment");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runDirectPreview: skipped publish produces no comment", async () => {
+  // If the PR head changes before publish commits (beforeCommit returns false),
+  // the result is skipped and no comment must be posted.
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    await writeFile(join(dir, "index.html"), "<html></html>");
+    const mock = makeApiMock({ prHeadSha: "changed" });
+    const config = makeConfig({ buildDir: dir, phase: "publish", outputFile: join(dir, "outputs") });
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.ok(result.skipped, "PR head mismatch should skip");
+    assert.match(await readFile(config.outputFile, "utf8"), /^published=false$/m);
+    assert.equal(mock.comments.length, 0, "skipped publish must not create a comment");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("upsertDirectComment: pagination — own comment on page 2 is found and reused", async () => {
+  // Simulate GitHub pagination: page 1 returns 100 entries (all foreign bots),
+  // page 2 returns the own comment.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview" });
+  const ownId = 41898282;
+  const page1 = Array.from({ length: 100 }, (_, i) => ({
+    id: 100 + i,
+    body: "other content",
+    user: { id: 200 + i, type: "Bot", login: `bot-${i}[bot]` },
+  }));
+  const page2 = [
+    {
+      id: 999,
+      body: "<!-- pr-preview -->\nOwn comment on page 2",
+      user: { id: ownId, type: "Bot", login: "github-actions[bot]" },
+    },
+  ];
+  const patchedIds = [];
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: ownId, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET" && urlStr.includes("/issues/5/comments")) {
+      const data = urlStr.includes("page=2") ? page2 : page1;
+      return new Response(JSON.stringify(data));
+    }
+    if (method === "PATCH") {
+      patchedIds.push(Number(urlStr.split("/comments/")[1]));
+      return new Response(JSON.stringify({}));
+    }
+    if (method === "POST") throw new Error("Must not create a new comment when own exists on page 2");
+    return new Response(JSON.stringify({}));
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.equal(patchedIds.length, 1, "pagination: must find and patch own comment on page 2");
+  assert.equal(patchedIds[0], 999, "pagination: must patch the own comment (id 999)");
+});
+
+test("upsertDirectComment: repeated run does not create a duplicate comment", async () => {
+  // Simulates two sequential runs with the same github-actions[bot] token.
+  // After the first run a comment exists. The second run must PATCH, not POST.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview" });
+  const ownId = 41898282;
+  const comments = [];
+  let commentIdSeq = 1;
+  const patchedIds = [];
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: ownId, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET" && urlStr.includes("/issues/5/comments")) {
+      return new Response(JSON.stringify(comments));
+    }
+    if (method === "POST" && urlStr.includes("/issues/5/comments")) {
+      const body = JSON.parse(options.body);
+      const id = commentIdSeq++;
+      comments.push({ id, body: body.body, user: { id: ownId, type: "Bot", login: "github-actions[bot]" } });
+      return new Response(JSON.stringify({ id }));
+    }
+    if (method === "PATCH") {
+      patchedIds.push(Number(urlStr.split("/comments/")[1]));
+      const body = JSON.parse(options.body);
+      const comment = comments.find((c) => c.id === Number(urlStr.split("/comments/")[1]));
+      if (comment) comment.body = body.body;
+      return new Response(JSON.stringify({}));
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+
+  // First run: should create a new comment
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.equal(comments.length, 1, "first run: one comment created");
+  assert.equal(patchedIds.length, 0, "first run: no patch yet");
+
+  // Second run: should reuse (patch) the existing comment
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.equal(comments.length, 1, "second run: no duplicate created");
+  assert.equal(patchedIds.length, 1, "second run: existing comment patched");
+  assert.equal(patchedIds[0], 1, "second run: patched the original comment");
 });
 
 test("upsertDirectComment: does not match non-bot comments", async () => {
@@ -474,4 +718,559 @@ test("loadDirectConfig: accepts custom TARGET_REPOSITORY", () => {
   const config = loadDirectConfig({ ...BASE_ENV, TARGET_REPOSITORY: "other-org/pages" });
   assert.equal(config.targetRepository, "other-org/pages");
   assert.equal(config.sourceRepository, "org/repo");
+});
+
+// ---------------------------------------------------------------------------
+// Path-prefix scenario tests (Bug #1)
+// The setup step resolves umbrella-dir into preview_target_folder=<dir>/pr-N.
+// direct-preview.mjs must receive only the umbrella-dir part (pathPrefix) so
+// that publishFiles can append pr-N itself without duplication.
+// ---------------------------------------------------------------------------
+
+function makeApiMockForPrefix({
+  prNumber = "42",
+  prState = "open",
+  prHeadSha = SHA,
+  exists = false,
+  pathPrefix = "catalog",
+} = {}) {
+  const comments = [];
+  let commentIdSeq = 1;
+  const commits = [];
+
+  // Build a multi-level OID map for tree navigation.
+  // E.g. pathPrefix="docs/nested" → root→docs→nested→pr-N
+  const ROOT_TREE_OID = "c0".repeat(20);
+  const PR_TREE_OID = "e0".repeat(20);
+  const prFiles = exists ? [{ path: "index.html", type: "blob", mode: "100644", sha: SHA }] : [];
+  const segments = pathPrefix.split("/");
+  const segOids = segments.map((_, i) => ("b" + (i + 1)).padEnd(40, "0"));
+  const oidMap = new Map();
+  oidMap.set(ROOT_TREE_OID, [
+    { path: ".nojekyll", type: "blob", mode: "100644", sha: SHA },
+    ...(exists ? [{ path: segments[0], type: "tree", sha: segOids[0] }] : []),
+  ]);
+  for (let i = 0; i < segments.length; i++) {
+    if (i < segments.length - 1) {
+      oidMap.set(segOids[i], exists ? [{ path: segments[i + 1], type: "tree", sha: segOids[i + 1] }] : []);
+    } else {
+      oidMap.set(segOids[i], exists ? [{ path: "pr-" + prNumber, type: "tree", sha: PR_TREE_OID }] : []);
+    }
+  }
+  oidMap.set(PR_TREE_OID, prFiles);
+
+  async function fetchImpl(url, options) {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+
+    if (method === "POST" && urlStr.includes("/graphql")) {
+      const input = JSON.parse(options.body).variables.input;
+      commits.push(input);
+      return new Response(
+        JSON.stringify({
+          data: {
+            createCommitOnBranch: {
+              commit: { oid: COMMIT_OID, signature: { isValid: true, wasSignedByGitHub: true, state: "VALID" } },
+            },
+          },
+        }),
+      );
+    }
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET" && urlStr.includes("/git/ref/")) {
+      return new Response(JSON.stringify({ object: { sha: SHA } }));
+    }
+    if (method === "GET" && urlStr.includes("/git/commits/")) {
+      return new Response(JSON.stringify({ tree: { sha: ROOT_TREE_OID } }));
+    }
+    if (method === "GET" && urlStr.includes("recursive=1")) {
+      return new Response(JSON.stringify({ tree: prFiles }));
+    }
+    for (const [oid, tree] of oidMap) {
+      if (urlStr.includes("/git/trees/" + oid)) {
+        return new Response(JSON.stringify({ tree }));
+      }
+    }
+    if (method === "GET" && urlStr.includes("/git/trees/")) {
+      return new Response(JSON.stringify({ tree: oidMap.get(ROOT_TREE_OID) }));
+    }
+    if (method === "GET" && urlStr.includes("/pulls/" + prNumber)) {
+      return new Response(
+        JSON.stringify({
+          number: Number(prNumber),
+          state: prState,
+          draft: false,
+          head: { sha: prHeadSha, repo: { id: 123 } },
+          base: { repo: { id: 123 } },
+        }),
+      );
+    }
+    if (method === "GET" && urlStr.includes("/issues/" + prNumber + "/comments")) {
+      return new Response(JSON.stringify(comments));
+    }
+    if (method === "POST" && urlStr.includes("/issues/" + prNumber + "/comments")) {
+      const body = JSON.parse(options.body);
+      const id = commentIdSeq++;
+      comments.push({ id, body: body.body, user: { type: "Bot", login: "github-actions[bot]" } });
+      return new Response(JSON.stringify({ id }));
+    }
+    if (method === "PATCH" && urlStr.includes("/issues/comments/")) {
+      const id = Number(urlStr.split("/issues/comments/")[1]);
+      const body = JSON.parse(options.body);
+      const comment = comments.find((c) => c.id === id);
+      if (comment) comment.body = body.body;
+      return new Response(JSON.stringify({ id }));
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  }
+
+  return { fetchImpl, commits, comments };
+}
+
+function makeConfigForPR42(pathPrefix, pagesBaseUrl, targetRepository = "org/pages") {
+  return makeConfig({
+    prNumber: "42",
+    headSha: SHA,
+    pathPrefix,
+    pagesBaseUrl,
+    targetRepository,
+    sourceRepository: "org/catalog",
+  });
+}
+
+// Scenario A: cross-repo (org/catalog → org/pages), no umbrella-dir
+// setup computes UMBRELLA_DIR=catalog → preview_target_folder=catalog/pr-42
+// pathPrefix must be "catalog", not "catalog/pr-42"
+// Expected index.html path: catalog/pr-42/index.html
+test("path-prefix A synchronize: cross-repo without umbrella-dir → catalog/pr-42/index.html", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    await writeFile(join(dir, "index.html"), "<html></html>");
+    const mock = makeApiMockForPrefix({ prNumber: "42" });
+    const config = { ...makeConfigForPR42("catalog", "https://org.github.io/pages"), buildDir: dir };
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.equal(result.changed, true, "A sync: should publish");
+    const additions = mock.commits[0].fileChanges.additions.map((a) => a.path);
+    assert.ok(
+      additions.some((p) => p === "catalog/pr-42/index.html"),
+      "A sync: index.html at catalog/pr-42/index.html, got: " + JSON.stringify(additions),
+    );
+    assert.ok(result.previewUrl?.includes("catalog/pr-42/"), "A sync: previewUrl contains catalog/pr-42/");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("path-prefix A closed: cross-repo without umbrella-dir removes catalog/pr-42/", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    const mock = makeApiMockForPrefix({ prNumber: "42", prState: "closed", exists: true, pathPrefix: "catalog" });
+    mock.comments.push({
+      id: 1,
+      body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/catalog/pr-42/",
+      user: { id: 41898282, type: "Bot", login: "github-actions[bot]" },
+    });
+    const config = { ...makeConfigForPR42("catalog", "https://org.github.io/pages", "org/pages"), prAction: "closed" };
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.equal(result.removed, true, "A closed: should remove");
+    const deletions = mock.commits[0].fileChanges.deletions.map((d) => d.path);
+    assert.ok(
+      deletions.some((p) => p.startsWith("catalog/pr-42/")),
+      "A closed: deletion under catalog/pr-42/, got: " + JSON.stringify(deletions),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Scenario B: same-repo (org/catalog → org/catalog), no umbrella-dir
+// setup computes UMBRELLA_DIR=pr-preview → preview_target_folder=pr-preview/pr-42
+// pathPrefix must be "pr-preview"
+// Expected index.html path: pr-preview/pr-42/index.html
+test("path-prefix B synchronize: same-repo without umbrella-dir → pr-preview/pr-42/index.html", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    await writeFile(join(dir, "index.html"), "<html></html>");
+    const mock = makeApiMockForPrefix({ prNumber: "42" });
+    const config = {
+      ...makeConfigForPR42("pr-preview", "https://org.github.io/catalog"),
+      targetRepository: "org/catalog",
+      sourceRepository: "org/catalog",
+      buildDir: dir,
+    };
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.equal(result.changed, true, "B sync: should publish");
+    const additions = mock.commits[0].fileChanges.additions.map((a) => a.path);
+    assert.ok(
+      additions.some((p) => p === "pr-preview/pr-42/index.html"),
+      "B sync: index.html at pr-preview/pr-42/index.html, got: " + JSON.stringify(additions),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("path-prefix B closed: same-repo without umbrella-dir removes pr-preview/pr-42/", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    const mock = makeApiMockForPrefix({ prNumber: "42", prState: "closed", exists: true, pathPrefix: "pr-preview" });
+    mock.comments.push({
+      id: 1,
+      body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/catalog/pr-preview/pr-42/",
+      user: { id: 41898282, type: "Bot", login: "github-actions[bot]" },
+    });
+    const config = {
+      ...makeConfigForPR42("pr-preview", "https://org.github.io/catalog"),
+      targetRepository: "org/catalog",
+      sourceRepository: "org/catalog",
+      prAction: "closed",
+    };
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.equal(result.removed, true, "B closed: should remove");
+    const deletions = mock.commits[0].fileChanges.deletions.map((d) => d.path);
+    assert.ok(
+      deletions.some((p) => p.startsWith("pr-preview/pr-42/")),
+      "B closed: deletion under pr-preview/pr-42/, got: " + JSON.stringify(deletions),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Scenario C: explicit umbrella-dir=docs/nested
+// setup computes preview_target_folder=docs/nested/pr-42
+// pathPrefix must be "docs/nested"
+// Expected index.html path: docs/nested/pr-42/index.html
+test("path-prefix C synchronize: explicit umbrella-dir docs/nested → docs/nested/pr-42/index.html", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    await writeFile(join(dir, "index.html"), "<html></html>");
+    const mock = makeApiMockForPrefix({ prNumber: "42" });
+    const config = { ...makeConfigForPR42("docs/nested", "https://org.github.io/pages"), buildDir: dir };
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.equal(result.changed, true, "C sync: should publish");
+    const additions = mock.commits[0].fileChanges.additions.map((a) => a.path);
+    assert.ok(
+      additions.some((p) => p === "docs/nested/pr-42/index.html"),
+      "C sync: index.html at docs/nested/pr-42/index.html, got: " + JSON.stringify(additions),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("path-prefix C closed: explicit umbrella-dir docs/nested removes docs/nested/pr-42/", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    const mock = makeApiMockForPrefix({ prNumber: "42", prState: "closed", exists: true, pathPrefix: "docs/nested" });
+    mock.comments.push({
+      id: 1,
+      body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/docs/nested/pr-42/",
+      user: { id: 41898282, type: "Bot", login: "github-actions[bot]" },
+    });
+    const config = { ...makeConfigForPR42("docs/nested", "https://org.github.io/pages"), prAction: "closed" };
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    assert.equal(result.removed, true, "C closed: should remove");
+    const deletions = mock.commits[0].fileChanges.deletions.map((d) => d.path);
+    assert.ok(
+      deletions.some((p) => p.startsWith("docs/nested/pr-42/")),
+      "C closed: deletion under docs/nested/pr-42/, got: " + JSON.stringify(deletions),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Cross-contamination guard: a preview from org/other-repo (pathPrefix=other-repo)
+// must not be touched when deploying org/catalog (pathPrefix=catalog), same PR number.
+test("path-prefix isolation: unrelated prefix untouched on deploy", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  try {
+    await writeFile(join(dir, "index.html"), "<html></html>");
+    // Mock has a root pr-42/ entry (simulates stray root-level directory) — must not be deleted.
+    const unrelatedMock = {
+      commits: [],
+      comments: [],
+      commentIdSeq: 1,
+    };
+    async function fetchImpl(url, options) {
+      const method = options?.method ?? "GET";
+      const urlStr = url.toString();
+      if (method === "POST" && urlStr.includes("/graphql")) {
+        const input = JSON.parse(options.body).variables.input;
+        unrelatedMock.commits.push(input);
+        return new Response(
+          JSON.stringify({
+            data: {
+              createCommitOnBranch: {
+                commit: { oid: COMMIT_OID, signature: { isValid: true, wasSignedByGitHub: true, state: "VALID" } },
+              },
+            },
+          }),
+        );
+      }
+      if (method === "GET" && urlStr.includes("/git/ref/")) {
+        return new Response(JSON.stringify({ object: { sha: SHA } }));
+      }
+      if (method === "GET" && urlStr.includes("/git/commits/")) {
+        return new Response(JSON.stringify({ tree: { sha: "c".repeat(40) } }));
+      }
+      if (method === "GET" && urlStr.includes("recursive=1")) {
+        return new Response(JSON.stringify({ tree: [] }));
+      }
+      if (method === "GET" && urlStr.includes("/git/trees/")) {
+        // Root tree contains .nojekyll, a stray pr-42/, and other-repo/ namespace.
+        return new Response(
+          JSON.stringify({
+            tree: [
+              { path: ".nojekyll", type: "blob", mode: "100644", sha: SHA },
+              { path: "pr-42", type: "tree", sha: "e".repeat(40) },
+              { path: "catalog", type: "tree", sha: "f".repeat(40) },
+            ],
+          }),
+        );
+      }
+      if (method === "GET" && urlStr.includes("/pulls/42")) {
+        return new Response(
+          JSON.stringify({
+            number: 42,
+            state: "open",
+            draft: false,
+            head: { sha: SHA, repo: { id: 123 } },
+            base: { repo: { id: 123 } },
+          }),
+        );
+      }
+      if (method === "GET" && urlStr.includes("/issues/42/comments")) {
+        return new Response(JSON.stringify(unrelatedMock.comments));
+      }
+      if (method === "GET" && urlStr.endsWith("/user")) {
+        return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+      }
+      if (method === "POST" && urlStr.includes("/issues/42/comments")) {
+        const body = JSON.parse(options.body);
+        const id = unrelatedMock.commentIdSeq++;
+        unrelatedMock.comments.push({ id, body: body.body, user: { type: "Bot", login: "github-actions[bot]" } });
+        return new Response(JSON.stringify({ id }));
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }
+
+    const config = { ...makeConfigForPR42("catalog", "https://org.github.io/pages"), buildDir: dir };
+    await runDirectPreview(config, { fetchImpl, log: () => {} });
+
+    // The commit must only add under catalog/pr-42/, not touch pr-42/ at root.
+    assert.equal(unrelatedMock.commits.length, 1, "isolation: exactly one commit");
+    const allPaths = [
+      ...unrelatedMock.commits[0].fileChanges.additions.map((a) => a.path),
+      ...unrelatedMock.commits[0].fileChanges.deletions.map((d) => d.path),
+    ];
+    assert.ok(
+      allPaths.every((p) => p.startsWith("catalog/pr-42/") || p === ".nojekyll"),
+      "isolation: all changed paths are within catalog/pr-42/ or .nojekyll, got: " + JSON.stringify(allPaths),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Bug #2: PAT-token identity produces a duplicate comment on re-run
+// A PAT authenticates as user type "User", not "Bot". The existing filter
+// (comment.user?.type === "Bot") misses PAT comments → second run creates POST
+// instead of PATCH.
+// ---------------------------------------------------------------------------
+
+test("upsertDirectComment: PAT (User type) comment is reused on re-run, not duplicated", async () => {
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview" });
+  // Existing comment posted by a PAT-based identity (type "User", id 7777).
+  // On re-run, GET /user returns the same identity → matched by numeric ID.
+  const patUserId = 7777;
+  const comments = [
+    {
+      id: 50,
+      body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/pr-5/",
+      user: { id: patUserId, type: "User", login: "mybot" },
+    },
+  ];
+  const patchedIds = [];
+  let postCalled = false;
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: patUserId, login: "mybot", type: "User" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify(comments));
+    if (method === "PATCH") {
+      patchedIds.push(Number(urlStr.split("/comments/")[1]));
+      return new Response(JSON.stringify({}));
+    }
+    if (method === "POST") {
+      postCalled = true;
+      return new Response(JSON.stringify({ id: 51 }));
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.ok(!postCalled, "PAT re-run: must not create a second comment");
+  assert.equal(patchedIds.length, 1, "PAT re-run: must patch the existing comment");
+  assert.equal(patchedIds[0], 50, "PAT re-run: patched the correct comment ID");
+});
+
+test("upsertDirectComment: human comment with marker is not reused (fork safety)", async () => {
+  // A human comment that happens to contain the marker must not be patched —
+  // only the bot or the action's own comment should be reused.
+  // After the fix, the selector must be tighter than just "marker present":
+  // it must require that the comment was originally posted by the same actor
+  // (github-actions[bot] or any [bot] login) OR by a PAT with the marker.
+  // The simplest safe rule: match any comment containing the marker —
+  // but NOT a human comment that was manually added with the marker text.
+  // We distinguish by checking user.type !== "User" with a known human login,
+  // OR we keep the existing "Bot" check and separately handle PAT logins.
+  // The expected behaviour: a plain human comment is NOT taken over.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview" });
+  const comments = [
+    {
+      id: 60,
+      body: "<!-- pr-preview -->\nI manually wrote this comment",
+      user: { id: 9999, type: "User", login: "human-dev" },
+    },
+  ];
+  let postCalled = false;
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      // Token identity is "pr-preview-bot" (id 8888), NOT "human-dev" (id 9999)
+      return new Response(JSON.stringify({ id: 8888, login: "pr-preview-bot", type: "User" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify(comments));
+    if (method === "POST") {
+      postCalled = true;
+      return new Response(JSON.stringify({ id: 61 }));
+    }
+    if (method === "PATCH") throw new Error("Should not patch a human comment");
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.ok(postCalled, "human comment with marker: must create new comment, not reuse");
+});
+
+// ---------------------------------------------------------------------------
+// Korrektur 2: QR suffix from resolve_qr_comment.py via qrCommentSuffix
+// ---------------------------------------------------------------------------
+
+test("upsertDirectComment: qrCommentSuffix is included in comment body", async () => {
+  // The comment step receives QR_COMMENT_SUFFIX from resolve_qr_comment.py
+  // and passes it through config.qrCommentSuffix into the comment body.
+  const qrSuffix = '<img src="https://org.github.io/pages/catalog/pr-42/pr-preview-qr.png" alt="QR Code" width="100">';
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview", qrCommentSuffix: qrSuffix });
+  let postedBody = "";
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify([]));
+    if (method === "POST") {
+      postedBody = JSON.parse(options.body).body;
+      return new Response(JSON.stringify({ id: 1 }));
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.ok(postedBody.includes(qrSuffix), "QR suffix included in comment body");
+});
+
+test("upsertDirectComment: no qrCommentSuffix → no QR in comment body", async () => {
+  // When qrCommentSuffix is empty (QR disabled or public check failed),
+  // the comment must not contain any QR-related img tags.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview", qrCommentSuffix: "" });
+  let postedBody = "";
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify([]));
+    if (method === "POST") {
+      postedBody = JSON.parse(options.body).body;
+      return new Response(JSON.stringify({ id: 1 }));
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.ok(!postedBody.includes("<img"), "no img tag when qrCommentSuffix is empty");
+  assert.ok(!postedBody.includes("pr-preview-qr.png"), "no QR filename when qrCommentSuffix is empty");
+});
+
+test("upsertDirectComment: GHES cross-repo QR suffix contains blob-raw URL", async () => {
+  // For GHES cross-repo (sourceRepo=org/catalog, targetRepo=org/pages, branch=main, PR=42),
+  // resolve_qr_comment.py produces a relative blob-raw URL:
+  // ../../../org/pages/blob/main/catalog/pr-42/pr-preview-qr.png?raw=true
+  // This is passed as qrCommentSuffix to the comment step.
+  const ghesQrUrl = "../../../org/pages/blob/main/catalog/pr-42/pr-preview-qr.png?raw=true";
+  const qrSuffix = `<img src="${ghesQrUrl}" alt="QR Code" width="100">`;
+  const config = makeConfig({
+    prNumber: "42",
+    commentHeader: "pr-preview",
+    qrCommentSuffix: qrSuffix,
+    sourceRepository: "org/catalog",
+    targetRepository: "org/pages",
+  });
+  let postedBody = "";
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET") return new Response(JSON.stringify([]));
+    if (method === "POST") {
+      postedBody = JSON.parse(options.body).body;
+      return new Response(JSON.stringify({ id: 1 }));
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+  await upsertDirectComment(config, "synchronize", false, new Map(), fetchImpl);
+  assert.ok(postedBody.includes(ghesQrUrl), "GHES cross-repo: comment contains blob-raw QR URL, got: " + postedBody);
+});
+
+test("runDirectPreview: phase=comment checks PR state before posting", async () => {
+  // phase=comment is used for the deferred comment step (after wait-for-url/qr).
+  // If the PR has changed between publish and comment steps, it must skip.
+  const config = makeConfig({ prNumber: "5", commentHeader: "pr-preview", phase: "comment", headSha: SHA });
+  let postCalled = false;
+  const fetchImpl = async (url, options) => {
+    const method = options?.method ?? "GET";
+    const urlStr = url.toString();
+    if (method === "GET" && urlStr.endsWith("/user")) {
+      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+    }
+    if (method === "GET" && urlStr.includes("/pulls/5")) {
+      // Simulate PR head changed: returns different SHA
+      return new Response(
+        JSON.stringify({
+          number: 5,
+          state: "open",
+          draft: false,
+          head: { sha: "d".repeat(40), repo: { id: 123 } },
+          base: { repo: { id: 123 } },
+        }),
+      );
+    }
+    if (method === "POST") {
+      postCalled = true;
+      return new Response(JSON.stringify({ id: 1 }));
+    }
+    return new Response(JSON.stringify([]));
+  };
+  const result = await runDirectPreview(config, { fetchImpl, log: () => {} });
+  assert.ok(result.skipped, "phase=comment: must skip when PR head changed");
+  assert.ok(!postCalled, "phase=comment: must not post comment when skipping");
 });

@@ -48,7 +48,9 @@ class TestActionContract(unittest.TestCase):
         self.assertNotIn("persist-credentials: true", self.text)
         self.assertNotIn("git push", self.text)
 
-    def run_setup(self, event: str, head_repo_id: str, action: str) -> dict[str, str]:
+    def run_setup(
+        self, event: str, head_repo_id: str, action: str, target: str = "org/pages", umbrella: str = ""
+    ) -> dict[str, str]:
         setup_step = self.text.split("    - name: Setup environment\n", 1)[1]
         run_block = setup_step.split("      run: |\n", 1)[1].split("\n    - name:", 1)[0]
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -66,13 +68,14 @@ class TestActionContract(unittest.TestCase):
                     "HEAD_REPOSITORY_ID": head_repo_id,
                     "PR_ACTION": action,
                     "PR_NUMBER": "37",
-                    "TARGET_REPO": "org/pages",
+                    "TARGET_REPO": target,
                     "TARGET_BRANCH": "main",
-                    "UMBRELLA_DIR": "",
+                    "UMBRELLA_DIR": umbrella,
                     "PAGES_BASE_URL": "https://org.github.io/pages",
                     "QR_ENABLED": "false",
                 },
                 check=True,
+                capture_output=True,
                 timeout=10,
             )
             return dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
@@ -83,7 +86,38 @@ class TestActionContract(unittest.TestCase):
             with self.subTest(action=event_action):
                 output = self.run_setup("pull_request", "123", event_action)
                 self.assertEqual(output["deployment_action"], expected)
+                self.assertEqual(output["umbrella_dir"], "source")
                 self.assertEqual(output["preview_target_folder"], "source/pr-37")
+
+    def test_setup_resolves_the_same_namespace_for_deploy_and_removal(self) -> None:
+        for target, umbrella, expected in (
+            ("org/source", "", "pr-preview"),
+            ("org/pages", "docs/nested", "docs/nested"),
+        ):
+            for event in ("opened", "closed"):
+                with self.subTest(target=target, event=event):
+                    output = self.run_setup("pull_request", "123", event, target, umbrella)
+                    self.assertEqual(output["umbrella_dir"], expected)
+                    self.assertEqual(output["preview_target_folder"], expected + "/pr-37")
+
+    def test_invalid_umbrella_segments_are_rejected(self) -> None:
+        for path in (".", "a/../b", "/root", "docs/.GiT/config", "a//b"):
+            with self.subTest(path=path), self.assertRaises(subprocess.CalledProcessError):
+                self.run_setup("pull_request", "123", "opened", umbrella=path)
+
+    def test_comment_waits_for_publication_and_uses_the_qr_outcome(self) -> None:
+        publish, wait = self.text.split("    - name: Wait for preview URL", 1)
+        qr, comment = wait.split("    - name: Post or update PR comment (API)", 1)
+        self.assertIn("DIRECT_PREVIEW_PHASE: publish", publish)
+        self.assertIn("id: qr_health_public", qr)
+        self.assertIn("DIRECT_PREVIEW_PHASE: comment", comment)
+        direct = publish.split("    - name: Publish preview (API)", 1)[1] + wait
+        self.assertEqual(direct.count("GITHUB_TOKEN: ${{ github.token }}"), 3)
+        self.assertNotIn("PUBLICATION_TOKEN:", comment.split("    - name: Remove prepared preview files", 1)[0])
+        self.assertIn("steps.qr_health_public.outcome == 'success'", comment)
+        self.assertIn("steps.setup.outputs.qr_code_suffix", comment)
+        self.assertEqual(wait.count("steps.publish.outputs.published == 'true'"), 3)
+        self.assertEqual(self.text.count("PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}"), 3)
 
     def test_forks_and_privileged_events_are_skipped(self) -> None:
         for event, repo, action in (
