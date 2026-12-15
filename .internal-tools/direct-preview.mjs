@@ -1,12 +1,10 @@
 import { appendFile, readdir, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
 import { publishFiles } from "./publish-static-preview.mjs";
 
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const OID = /^[1-9][0-9]*$/;
 
 function requireString(value, label) {
   if (typeof value !== "string" || !value.trim()) throw new Error("Missing " + label);
@@ -68,6 +66,8 @@ export function loadDirectConfig(env = process.env) {
     targetRepository,
     token: env.PUBLICATION_TOKEN || env.GITHUB_TOKEN || "",
     sourceToken: env.GITHUB_TOKEN || env.PUBLICATION_TOKEN || "",
+    useActionsToken: Boolean(env.GITHUB_TOKEN),
+    headRepositoryId: headRepoId,
     prNumber,
     prAction,
     headSha: requireString(env.PR_HEAD_SHA, "PR head SHA"),
@@ -78,6 +78,8 @@ export function loadDirectConfig(env = process.env) {
     commentTitle: env.COMMENT_TITLE || "PR Preview",
     commentFooter: env.COMMENT_FOOTER || "",
     qr: env.QR_CODE !== "false",
+    qrCommentSuffix: env.QR_COMMENT_SUFFIX || "",
+    phase: env.DIRECT_PREVIEW_PHASE || "all",
     includeSearchIndexes: (env.INCLUDE_SEARCH_INDEXES ?? "").toLowerCase() === "true",
     buildDir: env.BUILD_DIR || "build",
     outputFile: env.GITHUB_OUTPUT,
@@ -133,18 +135,18 @@ export async function readBuildDirectory(buildDir) {
 }
 
 export function createCommentClient(config, fetchImpl = globalThis.fetch) {
-  async function request(resource, method = "GET", body) {
-    const url =
-      config.apiUrl + "/repos/" + config.sourceRepository.split("/").map(encodeURIComponent).join("/") + "/" + resource;
+  const headers = {
+    "authorization": "Bearer " + config.sourceToken,
+    "accept": "application/vnd.github+json",
+    "content-type": "application/json",
+    "user-agent": "ord-direct-preview",
+  };
+
+  async function rawRequest(url, method = "GET", body) {
     const response = await fetchImpl(url, {
       method,
       redirect: "manual",
-      headers: {
-        "authorization": "Bearer " + config.sourceToken,
-        "accept": "application/vnd.github+json",
-        "content-type": "application/json",
-        "user-agent": "ord-direct-preview",
-      },
+      headers,
       signal: AbortSignal.timeout(60_000),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
@@ -153,6 +155,12 @@ export function createCommentClient(config, fetchImpl = globalThis.fetch) {
       throw new Error("GitHub API request failed (HTTP " + response.status + "): " + text.slice(0, 200));
     }
     return response.json();
+  }
+
+  async function request(resource, method = "GET", body) {
+    const url =
+      config.apiUrl + "/repos/" + config.sourceRepository.split("/").map(encodeURIComponent).join("/") + "/" + resource;
+    return rawRequest(url, method, body);
   }
 
   async function list(resource) {
@@ -167,7 +175,7 @@ export function createCommentClient(config, fetchImpl = globalThis.fetch) {
     throw new Error("GitHub pagination exceeded limits");
   }
 
-  return { request, list };
+  return { request, rawRequest, list };
 }
 
 export async function verifyPullRequest(config, fetchImpl = globalThis.fetch) {
@@ -187,10 +195,10 @@ export async function verifyPullRequest(config, fetchImpl = globalThis.fetch) {
   return { action: "synchronize", pr };
 }
 
-export async function upsertDirectComment(config, action, removed, files, fetchImpl = globalThis.fetch) {
+export async function upsertDirectComment(config, action, removed, files, fetchImpl = globalThis.fetch, beforeWrite) {
   const marker = "<!-- " + config.commentHeader + " -->";
-  const prefix = config.pathPrefix ? config.pathPrefix + "/" : "";
-  const previewUrl = config.pagesBaseUrl.replace(/\/+$/, "") + "/" + prefix + "pr-" + config.prNumber + "/";
+  const base = config.pagesBaseUrl.replace(/\/+$/, "");
+  const previewUrl = [base, config.pathPrefix, "pr-" + config.prNumber].filter(Boolean).join("/") + "/";
 
   let body;
   if (action === "closed") {
@@ -198,28 +206,23 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
     body = marker + "\n" + config.commentTitle + " was removed because this PR is closed.";
   } else {
     body = marker + "\n" + config.commentTitle + ": " + previewUrl;
-    const qr = files.get("pr-preview-qr.png");
-    if (
-      config.qr &&
-      qr &&
-      Buffer.from(qr.contents, "base64")
-        .subarray(0, 8)
-        .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    ) {
-      body += "\n\n[![QR code for the preview](" + previewUrl + "pr-preview-qr.png)](" + previewUrl + ")";
-    }
+    if (config.qr && config.qrCommentSuffix) body += "\n\n" + config.qrCommentSuffix;
     if (config.commentFooter) body += "\n\n" + config.commentFooter;
   }
 
   const client = createCommentClient(config, fetchImpl);
+
+  const self = await client.rawRequest(config.apiUrl + "/user").catch(() => null);
+  const ownId = Number.isSafeInteger(self?.id) && self.id > 0 ? self.id : null;
+  if (ownId === null && !config.useActionsToken) return null;
+
   const comments = await client.list("issues/" + config.prNumber + "/comments");
-  const existing = comments.find(
-    (comment) =>
-      comment.user?.type === "Bot" &&
-      (comment.user.login === "github-actions[bot]" || comment.user.login?.endsWith("[bot]")) &&
-      typeof comment.body === "string" &&
-      comment.body.includes(marker),
-  );
+  const existing = comments.find(({ user, body }) => {
+    if (typeof body !== "string" || !body.includes(marker)) return false;
+    return ownId === null ? user?.type === "Bot" && user.login === "github-actions[bot]" : user?.id === ownId;
+  });
+
+  if (beforeWrite && !(await beforeWrite())) return null;
   if (existing) {
     await client.request("issues/comments/" + existing.id, "PATCH", { body });
   } else {
@@ -230,59 +233,50 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
 
 export async function runDirectPreview(config, { fetchImpl = globalThis.fetch, log = console.log } = {}) {
   const isClosed = config.prAction === "closed";
-
-  let files;
-  if (isClosed) {
-    files = new Map();
-  } else {
-    files = await readBuildDirectory(config.buildDir);
+  const phase = config.phase || "all";
+  if (!["all", "publish", "comment"].includes(phase) || (isClosed && phase !== "all")) {
+    throw new Error("Invalid direct preview phase: " + phase);
   }
 
-  const publication = {
-    apiUrl: config.apiUrl,
-    graphqlUrl: config.graphqlUrl,
-    repository: config.targetRepository,
-    token: config.token,
-    branch: config.branch,
-    pathPrefix: config.pathPrefix,
-    pr: config.prNumber,
-    sha: config.headSha,
-    action: isClosed ? "closed" : "synchronize",
-  };
-
-  const stillCurrent = async () => {
-    const client = createCommentClient(config, fetchImpl);
-    const pr = await client.request("pulls/" + config.prNumber).catch(() => null);
-    if (!pr) return false;
-    if (isClosed) return pr.state === "closed";
-    return pr.state === "open" && !pr.draft && pr.head?.sha === config.headSha;
-  };
-
-  const result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
-
-  if (result.skipped) {
-    log("Skipping comment update: PR state changed.");
-    if (config.outputFile) {
-      await appendFile(config.outputFile, "removed=false\npreview-url=\n");
-    }
-    return { skipped: true };
+  const stillCurrent = async () => !(await verifyPullRequest(config, fetchImpl)).skip;
+  let result = {};
+  const files = isClosed || phase === "comment" ? new Map() : await readBuildDirectory(config.buildDir);
+  if (phase !== "comment") {
+    const publication = {
+      apiUrl: config.apiUrl,
+      graphqlUrl: config.graphqlUrl,
+      repository: config.targetRepository,
+      token: config.token,
+      branch: config.branch,
+      pathPrefix: config.pathPrefix,
+      pr: config.prNumber,
+      sha: config.headSha,
+      action: isClosed ? "closed" : "synchronize",
+    };
+    result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
   }
 
-  if (!(await stillCurrent())) {
-    log("PR state changed after publish; skipping comment.");
-    if (config.outputFile) {
-      await appendFile(config.outputFile, "removed=" + result.removed + "\npreview-url=\n");
-    }
-    return { skipped: true };
+  if (!result.skipped && phase !== "publish" && (!isClosed || result.removed)) {
+    result.previewUrl = await upsertDirectComment(
+      config,
+      config.prAction,
+      result.removed,
+      files,
+      fetchImpl,
+      stillCurrent,
+    );
+    if (!result.previewUrl) result.skipped = true;
   }
-
-  const previewUrl = await upsertDirectComment(config, publication.action, result.removed, files, fetchImpl);
-
+  if (result.skipped) log("Skipping preview update.");
   if (config.outputFile) {
-    await appendFile(config.outputFile, "removed=" + result.removed + "\npreview-url=" + (previewUrl || "") + "\n");
+    const outputs = [
+      `published=${phase === "publish" && !result.skipped}`,
+      `removed=${Boolean(result.removed)}`,
+      `preview-url=${result.previewUrl ?? ""}`,
+    ];
+    await appendFile(config.outputFile, outputs.join("\n") + "\n");
   }
-
-  return { ...result, previewUrl };
+  return result;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
