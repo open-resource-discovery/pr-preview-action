@@ -1934,7 +1934,7 @@ async function verifyProducer(config, event, client) {
   if (config.mode === "workflow-run") {
     if (config.eventName !== "workflow_run" || event.workflow_run?.id !== config.runId)
       throw new Error("Worker is not associated with its workflow_run event");
-  } else if (!["schedule", "workflow_dispatch", "push"].includes(config.eventName) || config.currentRunId !== config.runId) {
+  } else if (!["schedule", "workflow_dispatch", "push"].includes(config.eventName) || config.currentRunId !== config.runId || config.eventName === "push" && event?.ref !== "refs/heads/" + config.expectedBranch) {
     throw new Error("Data worker must consume its own trusted scheduled, manual or push run");
   }
   const repo = await client.get("");

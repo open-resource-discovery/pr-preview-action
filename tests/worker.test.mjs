@@ -19,7 +19,7 @@ async function zip() {
   for await (const chunk of archive.outputStream) chunks.push(chunk);
   return Buffer.concat(chunks);
 }
-test("stages only verified JSON from the current scheduled run in a fresh directory", async () => {
+test("stages only verified JSON from current schedule and default-branch push runs", async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "worker-test-"));
   try {
     const archive = await zip();
@@ -81,9 +81,22 @@ test("stages only verified JSON from the current scheduled run in a fresh direct
     const result = await runTrustedWorker(config, { fetchImpl, event: {} });
     assert.deepEqual(await readdir(result.directory), ["data.json"]);
     assert.deepEqual(JSON.parse(await readFile(path.join(result.directory, "data.json"), "utf8")), { value: 1 });
-    assert.equal(writes, 0);
     records["git/ref/heads/main"].object.sha = "b".repeat(40);
     await assert.rejects(runTrustedWorker(config, { fetchImpl, event: {} }), /current protected/);
+
+    records["git/ref/heads/main"].object.sha = SHA;
+    records["actions/runs/7"].event = "push";
+    const pushConfig = { ...config, eventName: "push" };
+    const pushed = await runTrustedWorker(pushConfig, { fetchImpl, event: { ref: "refs/heads/main" } });
+    assert.deepEqual(await readdir(pushed.directory), ["data.json"]);
+    assert.equal(await readFile(path.join(pushed.directory, "data.json"), "utf8"), '{"value":1}');
+    const staged = await readdir(tempRoot);
+    await assert.rejects(
+      runTrustedWorker(pushConfig, { fetchImpl, event: { ref: "refs/tags/v1.0.0" } }),
+      /own trusted/,
+    );
+    assert.deepEqual(await readdir(tempRoot), staged);
+    assert.equal(writes, 0);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

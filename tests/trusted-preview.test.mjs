@@ -134,8 +134,9 @@ test("data downloads are restricted to their own current default-branch run", as
 test("push downloads accept only the same current default-branch workflow run", async () => {
   const pushConfig = { ...config, mode: "download-verified", eventName: "push", currentRunId: 7 };
   const run = { event: "push", head_branch: "main", status: "in_progress", conclusion: null };
-  assert.equal((await verifyProducer(pushConfig, {}, fixture({ run }))).sha, SHA);
-  await assert.rejects(verifyProducer({ ...pushConfig, currentRunId: 8 }, {}, fixture({ run })), /own trusted/);
+  const event = { ref: "refs/heads/main" };
+  assert.equal((await verifyProducer(pushConfig, event, fixture({ run }))).sha, SHA);
+  await assert.rejects(verifyProducer({ ...pushConfig, currentRunId: 8 }, event, fixture({ run })), /own trusted/);
   for (const invalid of [
     { event: "pull_request" },
     { event: "schedule" },
@@ -145,9 +146,17 @@ test("push downloads accept only the same current default-branch workflow run", 
     { workflow_id: 99 },
   ]) {
     await assert.rejects(
-      verifyProducer(pushConfig, {}, fixture({ run: { ...run, ...invalid } })),
+      verifyProducer(pushConfig, event, fixture({ run: { ...run, ...invalid } })),
       /current protected|association/,
     );
+  }
+});
+
+test("push downloads require the full configured branch ref in the event", async () => {
+  const pushConfig = { ...config, mode: "download-verified", eventName: "push", currentRunId: 7 };
+  const client = fixture({ run: { event: "push", head_branch: "main" } });
+  for (const event of [{ ref: "refs/heads/feature" }, { ref: "refs/tags/v1.0.0" }, {}]) {
+    await assert.rejects(verifyProducer(pushConfig, event, client), /own trusted/);
   }
 });
 

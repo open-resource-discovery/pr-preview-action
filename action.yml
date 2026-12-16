@@ -4,7 +4,7 @@ author: "open-resource-discovery"
 
 inputs:
   artifact-format:
-    description: json (default) or static for verified scheduled/manual artifacts.
+    description: json (default) or static for verified scheduled, manual, or default-branch push artifacts.
     required: false
     default: json
   expected-artifact-pattern:
