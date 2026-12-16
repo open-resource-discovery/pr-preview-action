@@ -203,10 +203,10 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
   const legacyMarker = "<!-- Sticky Pull Request Comment" + config.commentHeader + " -->";
   const base = config.pagesBaseUrl.replace(/\/+$/, "");
   const previewUrl = [base, config.pathPrefix, "pr-" + config.prNumber].filter(Boolean).join("/") + "/";
+  const isClosed = action === "closed";
 
   let body;
-  if (action === "closed") {
-    if (!removed) return null;
+  if (isClosed) {
     body = marker + "\n" + config.commentTitle + " was removed because this PR is closed.";
   } else {
     body = marker + "\n" + config.commentTitle + ": " + previewUrl;
@@ -229,6 +229,10 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
     ownedComments.find(({ body }) => body.includes(marker)) ??
     ownedComments.find(({ body }) => body.trimEnd().endsWith("\n" + legacyMarker));
 
+  if (isClosed) {
+    if (!removed && !existing) return null;
+    if (existing?.body === body) return previewUrl;
+  }
   if (beforeWrite && !(await beforeWrite())) return null;
   if (existing) {
     await client.request("issues/comments/" + existing.id, "PATCH", { body });
@@ -263,8 +267,8 @@ export async function runDirectPreview(config, { fetchImpl = globalThis.fetch, l
     result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
   }
 
-  if (!result.skipped && phase !== "publish" && (!isClosed || result.removed)) {
-    result.previewUrl = await upsertDirectComment(
+  if (!result.skipped && phase !== "publish") {
+    const previewUrl = await upsertDirectComment(
       config,
       config.prAction,
       result.removed,
@@ -272,7 +276,10 @@ export async function runDirectPreview(config, { fetchImpl = globalThis.fetch, l
       fetchImpl,
       stillCurrent,
     );
-    if (!result.previewUrl) result.skipped = true;
+    if (previewUrl || !isClosed || result.removed) {
+      result.previewUrl = previewUrl;
+      if (!previewUrl) result.skipped = true;
+    }
   }
   if (result.skipped) log("Skipping preview update.");
   if (config.outputFile) {

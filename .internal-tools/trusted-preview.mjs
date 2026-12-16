@@ -281,9 +281,9 @@ async function upsertComment(config, producer, client, result, files) {
   const marker = "<!-- " + config.commentHeader + " -->";
   const prefix = config.pathPrefix ? config.pathPrefix + "/" : "";
   const previewUrl = config.pagesBaseUrl.replace(/\/+$/, "") + "/" + prefix + "pr-" + producer.pr.number + "/";
+  const isClosed = producer.action === "closed";
   let body;
-  if (producer.action === "closed") {
-    if (!result.removed) return;
+  if (isClosed) {
     body = marker + "\n" + config.commentTitle + " was removed because this PR is closed.";
   } else {
     body = marker + "\n" + config.commentTitle + ": " + previewUrl;
@@ -307,8 +307,12 @@ async function upsertComment(config, producer, client, result, files) {
       typeof comment.body === "string" &&
       comment.body.includes(marker),
   );
-  if (existing) await client.request("issues/comments/" + existing.id, "PATCH", { body });
-  else await client.request("issues/" + producer.pr.number + "/comments", "POST", { body });
+  if (isClosed && !result.removed && !existing) return;
+  if (existing) {
+    if (!isClosed || existing.body !== body) await client.request("issues/comments/" + existing.id, "PATCH", { body });
+  } else {
+    await client.request("issues/" + producer.pr.number + "/comments", "POST", { body });
+  }
   return previewUrl;
 }
 

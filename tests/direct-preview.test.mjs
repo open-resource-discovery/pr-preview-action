@@ -154,10 +154,13 @@ function makeApiMock({
   prHeadSha = SHA,
   stale = false,
   prDraft = false,
+  failFirstPatch = false,
 } = {}) {
   const comments = [];
   let commentIdSeq = 1;
   const commits = [];
+  const patches = [];
+  let previewExists = exists;
 
   async function fetchImpl(url, options) {
     const method = options?.method ?? "GET";
@@ -179,6 +182,7 @@ function makeApiMock({
                 },
               },
             };
+      if (prState === "closed" && !body.errors) previewExists = false;
       return new Response(JSON.stringify(body));
     }
 
@@ -193,13 +197,13 @@ function makeApiMock({
       return new Response(JSON.stringify({ tree: { sha: "c".repeat(40) } }));
     }
     if (method === "GET" && urlStr.includes("recursive=1")) {
-      const tree = exists ? [{ path: "index.html", type: "blob", mode: "100644", sha: SHA }] : [];
+      const tree = previewExists ? [{ path: "index.html", type: "blob", mode: "100644", sha: SHA }] : [];
       return new Response(JSON.stringify({ tree }));
     }
     if (method === "GET" && urlStr.includes("/git/trees/")) {
       const isRoot = urlStr.endsWith("/" + "c".repeat(40));
       const tree = isRoot ? [{ path: ".nojekyll", type: "blob", mode: "100644", sha: SHA }] : [];
-      if (exists) {
+      if (previewExists) {
         const entry =
           isRoot && namespace
             ? { path: namespace, type: "tree", sha: "e".repeat(40) }
@@ -232,6 +236,8 @@ function makeApiMock({
     if (method === "PATCH" && urlStr.includes("/issues/comments/")) {
       const id = Number(urlStr.split("/issues/comments/")[1]);
       const body = JSON.parse(options.body);
+      patches.push(id);
+      if (failFirstPatch && patches.length === 1) return Response.json({}, { status: 503 });
       const comment = comments.find((c) => c.id === id);
       if (comment) comment.body = body.body;
       return new Response(JSON.stringify({ id }));
@@ -239,7 +245,7 @@ function makeApiMock({
     return new Response(JSON.stringify({}), { status: 404 });
   }
 
-  return { fetchImpl, commits, comments };
+  return { fetchImpl, commits, comments, patches };
 }
 
 function makeConfig(overrides = {}) {
@@ -352,9 +358,35 @@ test("cleanup: no-op when preview does not exist", async () => {
     const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
     assert.equal(result.removed, false);
     assert.equal(mock.commits.length, 0, "no commit on no-op cleanup");
+    assert.deepEqual(mock.comments, []);
+    assert.deepEqual(mock.patches, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("cleanup: retries an existing removal comment after a successful deletion", async () => {
+  const mock = makeApiMock({ exists: true, prState: "closed", failFirstPatch: true });
+  mock.comments.push({
+    id: 42,
+    body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/pr-5/",
+    user: { id: 41898282, login: "github-actions[bot]", type: "Bot" },
+  });
+  const config = makeConfig({ prAction: "closed" });
+  const run = () => runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+
+  await assert.rejects(run, /HTTP 503/);
+  assert.equal(mock.commits.length, 1);
+  assert.match(mock.comments[0].body, /PR Preview: https/);
+  const retry = await run();
+  assert.equal(retry.removed, false);
+  assert.equal(retry.changed, false);
+  assert.equal(mock.comments.length, 1);
+  assert.equal(mock.comments[0].id, 42);
+  assert.match(mock.comments[0].body, /was removed/);
+  await run();
+  assert.equal(mock.commits.length, 1);
+  assert.deepEqual(mock.patches, [42, 42]);
 });
 
 for (const header of ["pr-preview", "Docs Preview"]) {

@@ -88,3 +88,115 @@ test("stages only verified JSON from the current scheduled run in a fresh direct
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+function closedPreviewFixture(published) {
+  const repo = { id: 123, full_name: "ORD/repo", default_branch: "main" };
+  const config = loadWorkerConfig({
+    GITHUB_API_URL: "https://api.example.test",
+    GITHUB_GRAPHQL_URL: "https://api.example.test/graphql",
+    WORKER_MODE: "workflow-run",
+    GITHUB_REPOSITORY: repo.full_name,
+    GITHUB_EVENT_NAME: "workflow_run",
+    GITHUB_EVENT_PATH: "/unused-fixture-event.json",
+    GITHUB_RUN_ID: "8",
+    SOURCE_TOKEN: "fixture",
+    PRODUCER_WORKFLOW: "preview.yml",
+    PRODUCER_RUN_ID: "7",
+    STATIC_ARTIFACT_NAME: "preview",
+    TARGET_BRANCH: "gh-pages",
+    PAGES_BASE_URL: "https://pages.example.test",
+  });
+  const comment = {
+    id: 17,
+    body: "<!-- pr-preview -->\nPR Preview: https://pages.example.test/pr-2/",
+    user: { type: "Bot", login: "github-actions[bot]" },
+  };
+  const comments = published ? [comment] : [];
+  const commits = [];
+  const patches = [];
+  const replacementHead = "b".repeat(40);
+  const rootTree = "c".repeat(40);
+  const emptyTree = "d".repeat(40);
+  const previewTree = "e".repeat(40);
+  const marker = { path: ".nojekyll", type: "blob", mode: "100644", sha: SHA };
+  const records = {
+    "": repo,
+    "actions/workflows/preview.yml": { id: 9, path: ".github/workflows/preview.yml" },
+    "actions/runs/7": {
+      id: 7,
+      workflow_id: 9,
+      repository: repo,
+      head_repository: repo,
+      head_sha: SHA,
+      event: "pull_request",
+      status: "completed",
+      conclusion: "success",
+      pull_requests: [{ number: 2 }],
+    },
+    "pulls/2": { number: 2, state: "closed", base: { ref: "main", repo }, head: { sha: SHA, repo } },
+    ["git/commits/" + SHA]: { tree: { sha: rootTree } },
+    ["git/commits/" + replacementHead]: { tree: { sha: emptyTree } },
+    ["git/trees/" + rootTree]: { tree: [marker, { path: "pr-2", type: "tree", sha: previewTree }] },
+    ["git/trees/" + emptyTree]: { tree: [marker] },
+    ["git/trees/" + previewTree]: { tree: [{ path: "index.html", type: "blob", mode: "100644", sha: SHA }] },
+    "issues/2/comments": comments,
+  };
+  let hasPreview = published;
+  const fetchImpl = async (url, options) => {
+    const resource = new URL(url).pathname.replace(/^\/repos\/ORD\/repo\/?/, "");
+    if (resource === "/graphql" && options.method === "POST") {
+      commits.push(JSON.parse(options.body).variables.input);
+      hasPreview = false;
+      return Response.json({
+        data: {
+          createCommitOnBranch: {
+            commit: { oid: replacementHead, signature: { isValid: true, wasSignedByGitHub: true, state: "VALID" } },
+          },
+        },
+      });
+    }
+    if (resource === "issues/comments/17" && options.method === "PATCH") {
+      patches.push(JSON.parse(options.body).body);
+      if (patches.length === 1) return Response.json({}, { status: 503 });
+      comment.body = patches.at(-1);
+      return Response.json(comment);
+    }
+    assert.equal(options.method, "GET", resource);
+    if (resource === "git/ref/heads/gh-pages") {
+      return Response.json({ object: { sha: hasPreview ? SHA : replacementHead } });
+    }
+    assert.ok(resource in records, resource);
+    return Response.json(records[resource]);
+  };
+  const run = () => runTrustedWorker(config, { fetchImpl, event: { workflow_run: { id: 7 } }, log: () => {} });
+  return { run, commits, patches, comments };
+}
+
+test("the worker retries an existing removal comment after a successful deletion", async () => {
+  const { run, commits, patches, comments } = closedPreviewFixture(true);
+  await assert.rejects(run, /HTTP 503/);
+  assert.equal(commits.length, 1);
+  assert.deepEqual(commits[0].fileChanges.deletions, [{ path: "pr-2/index.html" }]);
+  assert.match(comments[0].body, /PR Preview: https/);
+
+  const retry = await run();
+  assert.equal(retry.changed, false);
+  assert.equal(retry.removed, false);
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].id, 17);
+  assert.match(comments[0].body, /was removed/);
+  await run();
+  assert.equal(commits.length, 1);
+  assert.equal(patches.length, 2);
+});
+
+test("the worker leaves a closed PR with no preview or preview comment alone", async () => {
+  const { run, commits, patches, comments } = closedPreviewFixture(false);
+  const result = await run();
+  assert.equal(result.changed, false);
+  assert.equal(result.removed, false);
+  assert.equal(result.previewUrl, undefined);
+  assert.deepEqual(commits, []);
+  assert.deepEqual(patches, []);
+  assert.deepEqual(comments, []);
+});
