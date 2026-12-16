@@ -211,8 +211,8 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
   } else {
     body = marker + "\n" + config.commentTitle + ": " + previewUrl;
     if (config.qr && config.qrCommentSuffix) body += "\n\n" + config.qrCommentSuffix;
-    if (config.commentFooter) body += "\n\n" + config.commentFooter;
   }
+  if (config.commentFooter) body += "\n\n" + config.commentFooter;
 
   const client = createCommentClient(config, fetchImpl);
 

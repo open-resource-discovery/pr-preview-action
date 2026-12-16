@@ -320,26 +320,29 @@ test("deploy: excludes QR code if disabled", async () => {
   }
 });
 
-test("cleanup: removes preview and updates comment", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
-  try {
+for (const [commentFooter, suffix] of [
+  ["", ""],
+  ["Powered by preview-action", "\n\nPowered by preview-action"],
+]) {
+  test(`cleanup: updates the existing comment with footer "${commentFooter}"`, async () => {
     const mock = makeApiMock({ exists: true, prState: "closed" });
     mock.comments.push({
       id: 1,
       body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/pr-5/",
       user: { id: 41898282, type: "Bot", login: "github-actions[bot]" },
     });
-    const config = makeConfig({ buildDir: dir, prAction: "closed" });
+    const config = makeConfig({ prAction: "closed", commentFooter });
     const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
     assert.equal(result.removed, true);
     assert.equal(mock.commits.length, 1);
     const commitInput = mock.commits[0];
     assert.ok(commitInput.fileChanges.deletions.length > 0, "has deletions");
-    assert.ok(mock.comments[0].body.includes("closed"), "comment updated for removal");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+    assert.equal(mock.comments.length, 1);
+    assert.equal(mock.comments[0].id, 1);
+    const body = `<!-- pr-preview -->\nPR Preview was removed because this PR is closed.${suffix}`;
+    assert.equal(mock.comments[0].body, body);
+  });
+}
 
 test("cleanup: no-op when preview does not exist", async () => {
   const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));

@@ -369,6 +369,7 @@ runs:
         PAGES_BASE_URL: ${{ inputs.pages-base-url }}
         COMMENT_HEADER: ${{ inputs.comment-header }}
         COMMENT_TITLE: ${{ inputs.comment-title }}
+        COMMENT_FOOTER: ${{ inputs.comment-footer }}
         GITHUB_TOKEN: ${{ github.token }}
         PUBLICATION_TOKEN: ${{ inputs.token || github.token }}
       run: node "$GITHUB_ACTION_PATH/.internal-tools/direct-preview.mjs"

@@ -44,6 +44,10 @@ class TestRemovePreview(unittest.TestCase):
         condition_text = " ".join(condition)
         self.assertIn("deployment_action == 'remove'", condition_text)
 
+    def test_remove_step_receives_configured_footer(self) -> None:
+        remove_block = self.text.split("Remove preview and comment (API)", 1)[1].split("\n    - name:", 1)[0]
+        self.assertIn("COMMENT_FOOTER: ${{ inputs.comment-footer }}", remove_block)
+
     def test_remove_step_does_not_check_out_pr_code(self) -> None:
         """The remove step receives BUILD_DIR but does not build the PR."""
         remove_block = self.text.split("Remove preview and comment (API)", 1)[1].split("\n    - name:", 1)[0]
