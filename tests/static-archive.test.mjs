@@ -147,6 +147,23 @@ test("requires exactly the expected JSON files for data publication", async () =
 
 export { makeZip };
 
+for (const jsonPathPrefix of ["data", "data/"]) {
+  test(`JSON validation stays within the directory "${jsonPathPrefix}"`, async () => {
+    const options = { jsonPathPrefix };
+    const html = "<h1>Database preview</h1>";
+    const files = await readStaticArchive(
+      await makeZip([
+        ["data/result.json", '{"ok":true}'],
+        ["database/index.html", html],
+      ]),
+      options,
+    );
+    assert.deepEqual([...files.keys()], ["data/result.json", "database/index.html"]);
+    assert.equal(Buffer.from(files.get("database/index.html").contents, "base64").toString(), html);
+    await assert.rejects(readStaticArchive(await makeZip([["data/result.json", "not JSON"]]), options), /invalid JSON/);
+  });
+}
+
 test("trusted namespace patterns admit site assets and validate JSON reports", async () => {
   const options = {
     allowedPattern: /^(?:data[/](?:index[.]json|(?:canary|prod)[/]report-[0-9-]+[.]json)|site[/].+)$/,

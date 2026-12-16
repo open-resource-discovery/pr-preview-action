@@ -1513,6 +1513,7 @@ async function readStaticArchive(buffer, options2 = {}) {
   boundedSize(buffer.length, limits.compressedBytes, "compressed size");
   const allowedPaths = options2.allowedPaths ? new Set(options2.allowedPaths) : null;
   if (allowedPaths) for (const name of allowedPaths) safeArchivePath(name);
+  const jsonDirectory = options2.jsonPathPrefix ? safeArchivePath(options2.jsonPathPrefix, true) + "/" : "";
   const zip = await openZip(buffer);
   try {
     const entries = await inspectEntries(zip, limits, allowedPaths, options2.allowedPattern);
@@ -1523,7 +1524,7 @@ async function readStaticArchive(buffer, options2 = {}) {
       const content = await readEntry(zip, entry, limits.fileBytes);
       actualBytes += content.length;
       boundedSize(actualBytes, limits.unpackedBytes, "unpacked size");
-      if (options2.jsonOnly || options2.jsonPathPrefix && name.startsWith(options2.jsonPathPrefix)) {
+      if (options2.jsonOnly || jsonDirectory && name.startsWith(jsonDirectory)) {
         try {
           JSON.parse(content.toString("utf8"));
         } catch {
