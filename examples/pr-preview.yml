@@ -33,12 +33,26 @@ jobs:
           npm ci
           npm run build
 
+      - name: Stage public preview files
+        id: stage-preview
+        if: github.event.action != 'closed'
+        run: |
+          staging_dir="$(mktemp -d "$RUNNER_TEMP/pr-preview-artifact.XXXXXX")"
+          rsync --recursive \
+            --include='/.well-known/' \
+            --include='/.well-known/preview.json' \
+            --exclude='/.well-known/***' \
+            --exclude='.*' \
+            build/ "$staging_dir/"
+          printf 'directory=%s\n' "$staging_dir" >> "$GITHUB_OUTPUT"
+
       - name: Upload preview artifact
         if: github.event.action != 'closed'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pr-preview
-          path: build/
+          path: ${{ steps.stage-preview.outputs.directory }}
+          include-hidden-files: true
           if-no-files-found: error
           # Retain the artifact only for the duration of the PR workflow run.
           retention-days: 1
@@ -58,7 +72,7 @@ jobs:
     steps:
       - name: Download preview artifact
         if: github.event.action != 'closed'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pr-preview
           path: build/

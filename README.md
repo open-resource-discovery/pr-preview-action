@@ -90,6 +90,8 @@ Copy [the example workflow](./examples/pr-preview.yml) and replace `REPLACE_WITH
 
 The example uses two independent jobs on clean runners. The build job runs without any secrets or write permissions. The publisher job retrieves the built output via an immutable, same-run artifact and runs the action with its write credentials. This separation ensures that untrusted PR code is never executed in the same job as the publication token.
 
+The build stages regular files and includes explicitly public dotfiles such as `build/.well-known/preview.json`. Add each additional public dotfile to the staging step's include rules.
+
 On a `closed` event the publisher job skips the artifact download and delegates cleanup directly to the action. The action removes the preview from the target branch via the GitHub API and updates the sticky PR comment.
 
 No third-party deploy or comment actions are required. All publication and cleanup use the GitHub REST and GraphQL APIs with signed commits.

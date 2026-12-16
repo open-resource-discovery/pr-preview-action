@@ -77,3 +77,75 @@ jobs:
         env:
           TEST_WORKER_BUNDLE: "1"
         run: node --test tests/worker.test.mjs
+
+      - name: Stage example preview fixture
+        id: stage-preview
+        run: |
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+
+          import yaml
+
+          files = {
+              "index.html": b"<h1>Preview</h1>\n",
+              "assets/example.txt": b"Static asset\n",
+              ".well-known/preview.json": b'{"ok":true}\n',
+              ".well-known/other.json": b"fixture\n",
+              ".env": b"fixture\n",
+              "assets/.env": b"fixture\n",
+              ".cache/example.txt": b"fixture\n",
+          }
+          for name, content in files.items():
+              path = Path("build", name)
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(content)
+
+          example = yaml.safe_load(Path("examples/pr-preview.yml").read_text(encoding="utf-8"))
+          steps = example["jobs"]["build"]["steps"]
+          stage = next(step for step in steps if step.get("id") == "stage-preview")
+          upload = next(step for step in steps if step.get("name") == "Upload preview artifact")
+          if upload["with"]["include-hidden-files"] is not True:
+              raise SystemExit("The example upload must include the staged public dotfile")
+          subprocess.run(["bash", "-e", "-c", stage["run"]], check=True)
+          PY
+
+      - name: Upload example preview fixture
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-artifact-fixture
+          path: ${{ steps.stage-preview.outputs.directory }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  preview-artifact:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Download example preview fixture
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: preview-artifact-fixture
+          path: build/
+
+      - name: Verify the preview download
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          build = Path("build")
+          expected = {
+              "index.html": b"<h1>Preview</h1>\n",
+              "assets/example.txt": b"Static asset\n",
+              ".well-known/preview.json": b'{"ok":true}\n',
+          }
+          actual = {
+              path.relative_to(build).as_posix(): path.read_bytes()
+              for path in build.rglob("*")
+              if path.is_file()
+          }
+          if actual != expected:
+              raise SystemExit(f"Unexpected preview artifact files or contents: {sorted(actual)}")
+          PY
