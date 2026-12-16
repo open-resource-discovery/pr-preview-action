@@ -147,7 +147,14 @@ test("readBuildDirectory: computes correct base64 contents", async () => {
 const SHA = "a".repeat(40);
 const COMMIT_OID = "f".repeat(40);
 
-function makeApiMock({ exists = false, prState = "open", prHeadSha = SHA, stale = false, prDraft = false } = {}) {
+function makeApiMock({
+  exists = false,
+  namespace = "",
+  prState = "open",
+  prHeadSha = SHA,
+  stale = false,
+  prDraft = false,
+} = {}) {
   const comments = [];
   let commentIdSeq = 1;
   const commits = [];
@@ -190,10 +197,15 @@ function makeApiMock({ exists = false, prState = "open", prHeadSha = SHA, stale 
       return new Response(JSON.stringify({ tree }));
     }
     if (method === "GET" && urlStr.includes("/git/trees/")) {
-      const tree = [
-        { path: ".nojekyll", type: "blob", mode: "100644", sha: SHA },
-        ...(exists ? [{ path: "pr-5", type: "tree", sha: "d".repeat(40) }] : []),
-      ];
+      const isRoot = urlStr.endsWith("/" + "c".repeat(40));
+      const tree = isRoot ? [{ path: ".nojekyll", type: "blob", mode: "100644", sha: SHA }] : [];
+      if (exists) {
+        const entry =
+          isRoot && namespace
+            ? { path: namespace, type: "tree", sha: "e".repeat(40) }
+            : { path: "pr-5", type: "tree", sha: "d".repeat(40) };
+        tree.push(entry);
+      }
       return new Response(JSON.stringify({ tree }));
     }
 
@@ -341,6 +353,47 @@ test("cleanup: no-op when preview does not exist", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const header of ["pr-preview", "Docs Preview"]) {
+  for (const prAction of ["synchronize", "closed"]) {
+    test(`legacy comment with header "${header}" is updated on ${prAction}`, async () => {
+      const isClosed = prAction === "closed";
+      const namespace = "explorer";
+      const config = loadDirectConfig({
+        ...BASE_ENV,
+        PR_ACTION: prAction,
+        DIRECT_PREVIEW_PHASE: isClosed ? "all" : "comment",
+        COMMENT_HEADER: header,
+        PREVIEW_PATH_PREFIX: namespace,
+      });
+      const mock = makeApiMock({ exists: isClosed, namespace, prState: isClosed ? "closed" : "open" });
+      const legacyBody = `Old preview\n<!-- Sticky Pull Request Comment${header} -->`;
+      const foreign = { id: 10, body: legacyBody, user: { id: 10, login: "other-bot[bot]", type: "Bot" } };
+      mock.comments.push(structuredClone(foreign), {
+        id: 42,
+        body: legacyBody,
+        user: { id: 41898282, login: "github-actions[bot]", type: "Bot" },
+      });
+
+      const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+
+      assert.equal(mock.comments.length, 2);
+      assert.deepEqual(mock.comments[0], foreign);
+      assert.equal(mock.comments[1].id, 42);
+      assert.ok(mock.comments[1].body.startsWith(`<!-- ${header} -->\n`));
+      if (isClosed) {
+        assert.equal(result.removed, true);
+        assert.equal(mock.commits.length, 1);
+        assert.deepEqual(mock.commits[0].fileChanges.deletions, [{ path: "explorer/pr-5/index.html" }]);
+        assert.match(mock.comments[1].body, /removed/);
+      } else {
+        const previewUrl = "https://org.github.io/repo/explorer/pr-5/";
+        assert.equal(result.previewUrl, previewUrl);
+        assert.ok(mock.comments[1].body.includes(previewUrl));
+      }
+    });
+  }
+}
 
 test("skips when PR head changes between setup and publish", async () => {
   const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
@@ -711,7 +764,8 @@ test("deploy: comment includes footer when configured", async () => {
 test("loadDirectConfig: rejects invalid comment header", () => {
   assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "bad header!" }), /Invalid comment marker/);
   assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "a".repeat(129) }), /Invalid comment marker/);
-  assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "has space" }), /Invalid comment marker/);
+  assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "   " }), /Invalid comment marker/);
+  assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "Docs\nPreview" }), /Invalid comment marker/);
 });
 
 test("loadDirectConfig: accepts custom TARGET_REPOSITORY", () => {

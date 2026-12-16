@@ -54,8 +54,11 @@ export function loadDirectConfig(env = process.env) {
   const pagesBaseUrl = env.PAGES_BASE_URL || "";
   if (pagesBaseUrl) httpsUrl(pagesBaseUrl, "Pages URL");
 
-  const commentHeader = env.COMMENT_HEADER || "pr-preview";
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(commentHeader)) throw new Error("Invalid comment marker");
+  const configuredHeader = env.COMMENT_HEADER || "pr-preview";
+  const commentHeader = configuredHeader.trim();
+  if (!commentHeader || configuredHeader.length > 128 || /[^A-Za-z0-9_ -]/.test(configuredHeader)) {
+    throw new Error("Invalid comment marker");
+  }
 
   const pathPrefix = env.PREVIEW_PATH_PREFIX || "";
 
@@ -197,6 +200,7 @@ export async function verifyPullRequest(config, fetchImpl = globalThis.fetch) {
 
 export async function upsertDirectComment(config, action, removed, files, fetchImpl = globalThis.fetch, beforeWrite) {
   const marker = "<!-- " + config.commentHeader + " -->";
+  const legacyMarker = "<!-- Sticky Pull Request Comment" + config.commentHeader + " -->";
   const base = config.pagesBaseUrl.replace(/\/+$/, "");
   const previewUrl = [base, config.pathPrefix, "pr-" + config.prNumber].filter(Boolean).join("/") + "/";
 
@@ -217,10 +221,13 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
   if (ownId === null && !config.useActionsToken) return null;
 
   const comments = await client.list("issues/" + config.prNumber + "/comments");
-  const existing = comments.find(({ user, body }) => {
-    if (typeof body !== "string" || !body.includes(marker)) return false;
+  const ownedComments = comments.filter(({ user, body }) => {
+    if (typeof body !== "string") return false;
     return ownId === null ? user?.type === "Bot" && user.login === "github-actions[bot]" : user?.id === ownId;
   });
+  const existing =
+    ownedComments.find(({ body }) => body.includes(marker)) ??
+    ownedComments.find(({ body }) => body.trimEnd().endsWith("\n" + legacyMarker));
 
   if (beforeWrite && !(await beforeWrite())) return null;
   if (existing) {

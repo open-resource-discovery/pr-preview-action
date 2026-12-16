@@ -92,6 +92,8 @@ class TestActionContract(unittest.TestCase):
     def test_setup_resolves_the_same_namespace_for_deploy_and_removal(self) -> None:
         for target, umbrella, expected in (
             ("org/source", "", "pr-preview"),
+            ("org/pages", "", "source"),
+            ("org/pages", "explorer", "explorer"),
             ("org/pages", "docs/nested", "docs/nested"),
         ):
             for event in ("opened", "closed"):
@@ -99,6 +101,7 @@ class TestActionContract(unittest.TestCase):
                     output = self.run_setup("pull_request", "123", event, target, umbrella)
                     self.assertEqual(output["umbrella_dir"], expected)
                     self.assertEqual(output["preview_target_folder"], expected + "/pr-37")
+                    self.assertEqual(output["preview_url"], f"https://org.github.io/pages/{expected}/pr-37/")
 
     def test_invalid_umbrella_segments_are_rejected(self) -> None:
         for path in (".", "a/../b", "/root", "docs/.GiT/config", "a//b"):
@@ -117,7 +120,15 @@ class TestActionContract(unittest.TestCase):
         self.assertIn("steps.qr_health_public.outcome == 'success'", comment)
         self.assertIn("steps.setup.outputs.qr_code_suffix", comment)
         self.assertEqual(wait.count("steps.publish.outputs.published == 'true'"), 3)
-        self.assertEqual(self.text.count("PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}"), 3)
+        self.assertIn("URL: ${{ steps.setup.outputs.preview_url }}", wait)
+        for name in (
+            "Publish preview (API)",
+            "Post or update PR comment (API)",
+            "Remove preview and comment (API)",
+        ):
+            step = self.text.split(f"    - name: {name}\n", 1)[1].split("\n    - name:", 1)[0]
+            with self.subTest(step=name):
+                self.assertIn("PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}", step)
 
     def test_forks_and_privileged_events_are_skipped(self) -> None:
         for event, repo, action in (

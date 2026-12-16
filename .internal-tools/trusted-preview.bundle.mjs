@@ -1755,6 +1755,7 @@ function buildFileChanges({ pr, action, files, state, pathPrefix = "" }) {
   for (const [file, entry] of desired) {
     validatePath(file);
     const previous = state.files.get(file);
+    if (previous?.mode === "100755" && previous.oid === entry.oid) continue;
     if (previous && previous.mode !== "100644") throw new Error(`Unsupported existing preview file mode: ${file}.`);
     if (previous?.oid !== entry.oid) additions.push({ path: prefix + file, contents: entry.contents });
   }
