@@ -167,6 +167,7 @@ function makeApiMock({
   prDraft = false,
   failFirstPatch = false,
 } = {}) {
+  const botUser = { id: 41898282, login: "github-actions[bot]", type: "Bot" };
   const comments = [];
   let commentIdSeq = 1;
   const commits = [];
@@ -202,7 +203,7 @@ function makeApiMock({
       return new Response(JSON.stringify({ object: { sha } }));
     }
     if (method === "GET" && urlStr.endsWith("/user")) {
-      return new Response(JSON.stringify({ id: 41898282, login: "github-actions[bot]", type: "Bot" }));
+      return Response.json(botUser);
     }
     if (method === "GET" && urlStr.includes("/git/commits/")) {
       return new Response(JSON.stringify({ tree: { sha: "c".repeat(40) } }));
@@ -241,7 +242,7 @@ function makeApiMock({
     if (method === "POST" && urlStr.includes("/issues/5/comments")) {
       const body = JSON.parse(options.body);
       const id = commentIdSeq++;
-      comments.push({ id, body: body.body, user: { type: "Bot", login: "github-actions[bot]" } });
+      comments.push({ id, body: body.body, user: botUser });
       return new Response(JSON.stringify({ id }));
     }
     if (method === "PATCH" && urlStr.includes("/issues/comments/")) {
@@ -321,6 +322,56 @@ test("deploy: publishes files and creates comment", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("the example queues overlapping publishers for the same sticky comment", { timeout: 5000 }, async () => {
+  const workflow = await readFile(new URL("../examples/pr-preview.yml", import.meta.url), "utf8");
+  const publishJob = workflow.replace(/\r\n/g, "\n").split("\n  publish:\n")[1] ?? "";
+  const queuesPublishers =
+    /^    concurrency:\n      group: ord-pr-preview-\$\{\{ github\.event\.pull_request\.number \}\}\n      queue: max$/m.test(
+      publishJob,
+    );
+  const config = makeConfig({ phase: "comment" });
+  const api = makeApiMock();
+  const firstListed = Promise.withResolvers();
+  const resumeFirst = Promise.withResolvers();
+  let lists = 0;
+  const fetchImpl = async (url, options) => {
+    const response = await api.fetchImpl(url, options);
+    if (options.method === "GET" && new URL(url).pathname.endsWith("/issues/5/comments") && ++lists === 1) {
+      firstListed.resolve();
+      await resumeFirst.promise;
+    }
+    return response;
+  };
+
+  // Model GitHub Actions' single active job in a concurrency group.
+  let tail = Promise.resolve();
+  const update = () => runDirectPreview(config, { fetchImpl, log: () => {} });
+  const submit = () => {
+    if (!queuesPublishers) return update();
+    tail = tail.then(update);
+    return tail;
+  };
+  const first = submit();
+  try {
+    await firstListed.promise;
+    const second = submit();
+    if (!queuesPublishers) await second;
+    const listsWhileHeld = lists;
+    resumeFirst.resolve();
+    await Promise.all([first, second]);
+    assert.equal(api.comments.length, 1);
+    assert.equal(listsWhileHeld, 1, "the second publisher must wait for the first write");
+  } finally {
+    resumeFirst.resolve();
+  }
+
+  const commentId = api.comments[0].id;
+  assert.deepEqual(api.patches, [commentId]);
+  await submit();
+  assert.equal(api.comments.length, 1);
+  assert.deepEqual(api.patches, [commentId, commentId]);
 });
 
 test("deploy: updates existing comment instead of creating duplicate", async () => {

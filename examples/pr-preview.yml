@@ -65,6 +65,9 @@ jobs:
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       (needs.build.result == 'success' || github.event.action == 'closed')
     runs-on: ubuntu-latest
+    concurrency:
+      group: ord-pr-preview-${{ github.event.pull_request.number }}
+      queue: max
     permissions:
       contents: write
       pull-requests: write

@@ -92,6 +92,8 @@ The example uses two independent jobs on clean runners. The build job runs witho
 
 The build stages regular files and includes explicitly public dotfiles such as `build/.well-known/preview.json`. Add each additional public dotfile to the staging step's include rules.
 
+Use the same per-PR concurrency group for every job in the repository that publishes, updates the sticky comment, or removes that PR's preview. The example uses `queue: max` to allow multiple pending jobs while each publish or cleanup finishes in turn.
+
 On a `closed` event the publisher job skips the artifact download and delegates cleanup directly to the action. The action removes the preview from the target branch via the GitHub API and updates the sticky PR comment.
 
 No third-party deploy or comment actions are required. All publication and cleanup use the GitHub REST and GraphQL APIs with signed commits.
