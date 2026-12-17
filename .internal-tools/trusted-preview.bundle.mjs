@@ -1387,6 +1387,7 @@ import { pathToFileURL } from "node:url";
 // .internal-tools/static-archive.mjs
 var import_yauzl = __toESM(require_yauzl(), 1);
 import { createHash } from "node:crypto";
+var jsonDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 var DEFAULT_LIMITS = Object.freeze({
   compressedBytes: 128 * 1024 * 1024,
   unpackedBytes: 512 * 1024 * 1024,
@@ -1526,7 +1527,7 @@ async function readStaticArchive(buffer, options2 = {}) {
       boundedSize(actualBytes, limits.unpackedBytes, "unpacked size");
       if (options2.jsonOnly || jsonDirectory && name.startsWith(jsonDirectory)) {
         try {
-          JSON.parse(content.toString("utf8"));
+          JSON.parse(jsonDecoder.decode(content));
         } catch {
           throw new Error("Artifact contains invalid JSON data");
         }

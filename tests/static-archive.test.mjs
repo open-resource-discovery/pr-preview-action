@@ -147,6 +147,20 @@ test("requires exactly the expected JSON files for data publication", async () =
 
 export { makeZip };
 
+for (const options of [{ jsonOnly: true }, { jsonPathPrefix: "data/" }]) {
+  test("validates UTF-8 before parsing JSON with " + Object.keys(options)[0], async () => {
+    const name = "data/result.json";
+    const valid = Buffer.from('{"name":"caf\u00e9 \uFFFD"}\n');
+    const invalid = Buffer.concat([Buffer.from('{"name":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}')]);
+    const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), valid]);
+    const files = await readStaticArchive(await makeZip([[name, valid]]), options);
+
+    assert.deepEqual(Buffer.from(files.get(name).contents, "base64"), valid);
+    await assert.rejects(readStaticArchive(await makeZip([[name, invalid]]), options), /invalid JSON/);
+    await assert.rejects(readStaticArchive(await makeZip([[name, withBom]]), options), /invalid JSON/);
+  });
+}
+
 for (const jsonPathPrefix of ["data", "data/"]) {
   test(`JSON validation stays within the directory "${jsonPathPrefix}"`, async () => {
     const options = { jsonPathPrefix };

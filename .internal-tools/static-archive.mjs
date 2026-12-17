@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import yauzl from "yauzl";
 
+// Keep a leading BOM visible to JSON.parse.
+const jsonDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export const DEFAULT_LIMITS = Object.freeze({
   compressedBytes: 128 * 1024 * 1024,
   unpackedBytes: 512 * 1024 * 1024,
@@ -154,7 +157,7 @@ export async function readStaticArchive(buffer, options = {}) {
       boundedSize(actualBytes, limits.unpackedBytes, "unpacked size");
       if (options.jsonOnly || (jsonDirectory && name.startsWith(jsonDirectory))) {
         try {
-          JSON.parse(content.toString("utf8"));
+          JSON.parse(jsonDecoder.decode(content));
         } catch {
           throw new Error("Artifact contains invalid JSON data");
         }

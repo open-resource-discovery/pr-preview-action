@@ -11,9 +11,9 @@ const { loadWorkerConfig, runTrustedWorker } = await import(
 );
 
 const SHA = "a".repeat(40);
-async function zip() {
+async function zip(content) {
   const archive = new yazl.ZipFile();
-  archive.addBuffer(Buffer.from('{"value":1}'), "data.json", { mode: 0o100644 });
+  archive.addBuffer(content, "data.json", { mode: 0o100644 });
   archive.end();
   const chunks = [];
   for await (const chunk of archive.outputStream) chunks.push(chunk);
@@ -22,7 +22,8 @@ async function zip() {
 test("stages only verified JSON from current schedule and default-branch push runs", async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "worker-test-"));
   try {
-    const archive = await zip();
+    const content = Buffer.from('{"value":"\uFFFD"}\n');
+    let archive = await zip(content);
     const repo = { id: 123, full_name: "ORD/repo", default_branch: "main" };
     const records = {
       "": repo,
@@ -80,7 +81,7 @@ test("stages only verified JSON from current schedule and default-branch push ru
     };
     const result = await runTrustedWorker(config, { fetchImpl, event: {} });
     assert.deepEqual(await readdir(result.directory), ["data.json"]);
-    assert.deepEqual(JSON.parse(await readFile(path.join(result.directory, "data.json"), "utf8")), { value: 1 });
+    assert.deepEqual(await readFile(path.join(result.directory, "data.json")), content);
     records["git/ref/heads/main"].object.sha = "b".repeat(40);
     await assert.rejects(runTrustedWorker(config, { fetchImpl, event: {} }), /current protected/);
 
@@ -89,11 +90,17 @@ test("stages only verified JSON from current schedule and default-branch push ru
     const pushConfig = { ...config, eventName: "push" };
     const pushed = await runTrustedWorker(pushConfig, { fetchImpl, event: { ref: "refs/heads/main" } });
     assert.deepEqual(await readdir(pushed.directory), ["data.json"]);
-    assert.equal(await readFile(path.join(pushed.directory, "data.json"), "utf8"), '{"value":1}');
+    assert.deepEqual(await readFile(path.join(pushed.directory, "data.json")), content);
     const staged = await readdir(tempRoot);
     await assert.rejects(
       runTrustedWorker(pushConfig, { fetchImpl, event: { ref: "refs/tags/v1.0.0" } }),
       /own trusted/,
+    );
+    archive = await zip(Buffer.concat([Buffer.from('{"value":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}')]));
+    records["actions/runs/7/artifacts"].artifacts[0].size_in_bytes = archive.length;
+    await assert.rejects(
+      runTrustedWorker(pushConfig, { fetchImpl, event: { ref: "refs/heads/main" } }),
+      /invalid JSON/,
     );
     assert.deepEqual(await readdir(tempRoot), staged);
     assert.equal(writes, 0);
