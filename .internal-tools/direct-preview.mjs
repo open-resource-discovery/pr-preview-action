@@ -44,9 +44,13 @@ export function loadDirectConfig(env = process.env) {
 
   const branch = env.TARGET_BRANCH || "main";
   if (
-    !/^[A-Za-z0-9][A-Za-z0-9/_.-]*$/.test(branch) ||
-    branch.split("/").some((p) => !p || p.startsWith(".") || p.endsWith(".") || p.endsWith(".lock")) ||
-    branch.includes("..")
+    branch === "HEAD" ||
+    branch.startsWith("-") ||
+    branch.endsWith(".") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    /[\x00-\x20\x7f~^:?*\\[]/.test(branch) ||
+    branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
   ) {
     throw new Error("Invalid target branch");
   }

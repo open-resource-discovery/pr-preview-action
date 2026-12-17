@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from urllib.parse import quote
 
 
 def main() -> int:
@@ -30,14 +31,15 @@ def main() -> int:
             qr_code_url = f"{qr_code_check_url}?v={int(time.time())}"
         else:
             qr_image_repo = args.target_repo or args.current_repo
+            branch = quote(args.target_branch, safe="/")
             if qr_image_repo == args.current_repo:
                 qr_code_url = (
-                    f"../blob/{args.target_branch}/"
+                    f"../blob/{branch}/"
                     f"{args.preview_target_folder}/pr-preview-qr.png?raw=true"
                 )
             else:
                 qr_code_url = (
-                    f"../../../{qr_image_repo}/blob/{args.target_branch}/"
+                    f"../../../{qr_image_repo}/blob/{branch}/"
                     f"{args.preview_target_folder}/pr-preview-qr.png?raw=true"
                 )
 

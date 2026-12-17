@@ -62,10 +62,21 @@ test("loadDirectConfig: rejects invalid PR number", () => {
   assert.throws(() => loadDirectConfig({ ...BASE_ENV, PR_NUMBER: "" }), /Invalid pull request number/);
 });
 
-test("loadDirectConfig: rejects unsafe target branch", () => {
-  assert.throws(() => loadDirectConfig({ ...BASE_ENV, TARGET_BRANCH: "../evil" }), /Invalid target branch/);
-  assert.throws(() => loadDirectConfig({ ...BASE_ENV, TARGET_BRANCH: "a..b" }), /Invalid target branch/);
-  assert.throws(() => loadDirectConfig({ ...BASE_ENV, TARGET_BRANCH: "ref.lock" }), /Invalid target branch/);
+test("loadDirectConfig: rejects invalid Git branch names", () => {
+  for (const branch of [
+    "../preview",
+    "preview..pages",
+    "preview/pages.lock",
+    "preview/pages.",
+    "preview//pages",
+    "preview pages",
+    "preview@{next",
+    "preview[pages",
+    "-preview",
+    "HEAD",
+  ]) {
+    assert.throws(() => loadDirectConfig({ ...BASE_ENV, TARGET_BRANCH: branch }), /Invalid target branch/, branch);
+  }
 });
 
 test("loadDirectConfig: accepts closed action", () => {
@@ -258,6 +269,40 @@ function makeConfig(overrides = {}) {
     }),
     ...overrides,
   };
+}
+
+for (const [branch, encodedRef] of [
+  ["_preview", "_preview"],
+  ["preview+pages", "preview%2Bpages"],
+  ["preview./r\u00e9vision", "preview./r%C3%A9vision"],
+]) {
+  test("deploy and cleanup accept Git branch " + branch, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+    try {
+      await writeFile(join(dir, "index.html"), "<h1>Preview</h1>");
+      for (const action of ["synchronize", "closed"]) {
+        const closed = action === "closed";
+        const api = makeApiMock({ exists: closed, prState: closed ? "closed" : "open" });
+        const config = loadDirectConfig({ ...BASE_ENV, BUILD_DIR: dir, PR_ACTION: action, TARGET_BRANCH: branch });
+        const refs = [];
+        const fetchImpl = (url, options) => {
+          const path = new URL(url).pathname;
+          if (path.includes("/git/ref/")) refs.push(path);
+          return api.fetchImpl(url, options);
+        };
+        const result = await runDirectPreview(config, { fetchImpl, log: () => {} });
+        assert.equal(result.changed, true);
+        assert.equal(Boolean(result.removed), closed);
+        assert.deepEqual([...new Set(refs)], ["/repos/org/repo/git/ref/heads/" + encodedRef]);
+        assert.deepEqual(
+          api.commits.map((input) => input.branch.branchName),
+          [branch],
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 test("deploy: publishes files and creates comment", async () => {
