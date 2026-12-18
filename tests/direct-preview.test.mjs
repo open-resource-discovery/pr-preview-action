@@ -167,6 +167,7 @@ function makeApiMock({
   removedByOther = false,
   prDraft = false,
   failFirstPatch = false,
+  hasNojekyll = true,
 } = {}) {
   const botUser = { id: 41898282, login: "github-actions[bot]", type: "Bot" };
   const comments = [];
@@ -219,7 +220,7 @@ function makeApiMock({
     }
     if (method === "GET" && urlStr.includes("/git/trees/")) {
       const isRoot = urlStr.endsWith("/" + "c".repeat(40));
-      const tree = isRoot ? [{ path: ".nojekyll", type: "blob", mode: "100644", sha: SHA }] : [];
+      const tree = isRoot && hasNojekyll ? [{ path: ".nojekyll", type: "blob", mode: "100644", sha: SHA }] : [];
       if (previewExists) {
         const entry =
           isRoot && namespace
@@ -391,6 +392,76 @@ test("an unchanged preview must verify its publishing commit before reporting su
   assert.equal(result.changed, false);
   assert.equal(api.commits.length, 1);
   assert.match(await readFile(outputFile, "utf8"), /^published=true$/m);
+});
+
+async function previewWithoutMarker(t, { staleAttempts = 0, exists = true } = {}) {
+  const temp = await mkdtemp(join(tmpdir(), "direct-preview-marker-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const buildDir = join(temp, "build");
+  await mkdir(buildDir);
+  if (exists) await writeFile(join(buildDir, "index.html"), "Preview");
+  const file = (await readBuildDirectory(buildDir)).get("index.html");
+  const outputFile = join(temp, "output");
+  await writeFile(outputFile, "");
+  const config = makeConfig({ buildDir, pathPrefix: "docs", outputFile });
+  const api = makeApiMock({ exists, namespace: "docs", hasNojekyll: false, staleAttempts });
+  const history = [];
+  const valid = { isValid: true, wasSignedByGitHub: true, state: "VALID" };
+  let signature = valid;
+  const fetchImpl = async (url, options) => {
+    const target = new URL(url);
+    if (file && target.searchParams.has("recursive")) {
+      return Response.json({ tree: [{ path: "index.html", type: "blob", mode: "100644", sha: file.oid }] });
+    }
+    if (target.pathname === "/graphql") {
+      const { variables } = JSON.parse(options.body);
+      if (!variables.input) {
+        const head = api.refReads.at(-1);
+        assert.deepEqual(variables, { owner: "org", name: "pages", head, path: "docs/pr-5" });
+        history.push(head);
+        const nodes = [{ oid: COMMIT_OID, signature }];
+        return Response.json({ data: { repository: { object: { oid: head, history: { nodes } } } } });
+      }
+    }
+    return api.fetchImpl(url, options);
+  };
+  const run = (phase, previewSignature = valid) => {
+    signature = previewSignature;
+    return runDirectPreview({ ...config, phase }, { fetchImpl, log: () => {} });
+  };
+  return { api, run, history, outputFile };
+}
+
+test("a missing Pages marker cannot replace the signature of an unchanged preview", async (t) => {
+  const { api, run, outputFile } = await previewWithoutMarker(t);
+  for (const phase of ["publish", "all"]) {
+    for (const signature of [null, { isValid: false, wasSignedByGitHub: true, state: "INVALID" }]) {
+      await assert.rejects(run(phase, signature), /verified GitHub signature/);
+    }
+  }
+  assert.equal(api.commits.length, 0);
+  assert.equal(api.comments.length, 0);
+  assert.equal(await readFile(outputFile, "utf8"), "");
+});
+
+test("adding the Pages marker rechecks the preview signature after the branch moves", async (t) => {
+  const { api, run, history, outputFile } = await previewWithoutMarker(t, { staleAttempts: 1 });
+  assert.equal((await run("publish")).changed, true);
+  assert.equal(api.commits.length, 2);
+  assert.deepEqual(history, api.refReads);
+  assert.notEqual(history[0], history[1]);
+  for (const [i, commit] of api.commits.entries()) {
+    assert.equal(commit.expectedHeadOid, history[i]);
+    assert.deepEqual(commit.fileChanges, { additions: [{ path: ".nojekyll", contents: "" }], deletions: [] });
+  }
+  assert.match(await readFile(outputFile, "utf8"), /^published=true$/m);
+});
+
+test("an empty first upload cannot publish just the Pages marker", async (t) => {
+  const { api, run, outputFile } = await previewWithoutMarker(t, { exists: false });
+  await assert.rejects(run("publish"), /empty preview/);
+  assert.equal(api.commits.length, 0);
+  assert.equal(await readFile(outputFile, "utf8"), "");
 });
 
 test("the example queues overlapping publishers for the same sticky comment", { timeout: 5000 }, async () => {

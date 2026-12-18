@@ -1833,11 +1833,13 @@ async function publishFiles(config, files, {
       state,
       pathPrefix: config.pathPrefix
     });
+    const previewUnchanged = fileChanges.deletions.length === 0 && fileChanges.additions.every(({ path: path2 }) => path2 === ".nojekyll");
+    if (config.action !== "closed" && previewUnchanged) {
+      if (!state.exists) throw new Error("Cannot publish an empty preview.");
+      const path2 = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
+      await client.verifyPreview(state.head, path2);
+    }
     if (fileChanges.additions.length === 0 && fileChanges.deletions.length === 0) {
-      if (config.action !== "closed") {
-        const path2 = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
-        await client.verifyPreview(state.head, path2);
-      }
       log("No changes to publish.");
       return { removed, changed: false, oid: state.head };
     }

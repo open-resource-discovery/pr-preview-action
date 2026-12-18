@@ -98,7 +98,7 @@ On a `closed` event the publisher job skips the artifact download and delegates 
 
 No third-party deploy or comment actions are required. All publication and cleanup use the GitHub REST and GraphQL APIs with signed commits.
 
-When a retry has no files to change, the publisher checks the GitHub signature on the last commit that changed the PR's preview directory. If that signature is missing or invalid, the action stops before reporting success. This also applies to unchanged previews from older deployments. A new build with changed preview content lets the publisher create a signed update.
+When the preview files are unchanged, the publisher checks the GitHub signature on the last commit that changed the PR's preview directory. This check also runs before adding a missing `.nojekyll` file at the root of the Pages branch. If that signature is missing or invalid, the action stops before reporting success. This also applies to unchanged previews from older deployments. A new build with changed preview content lets the publisher create a signed update.
 
 ## Security
 
