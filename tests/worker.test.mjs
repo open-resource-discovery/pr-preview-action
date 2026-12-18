@@ -109,7 +109,7 @@ test("stages only verified JSON from current schedule and default-branch push ru
   }
 });
 
-function closedPreviewFixture(published) {
+function closedPreviewFixture(published, { failFirstPatch = false } = {}) {
   const repo = { id: 123, full_name: "ORD/repo", default_branch: "main" };
   const config = loadWorkerConfig({
     GITHUB_API_URL: "https://api.example.test",
@@ -177,7 +177,7 @@ function closedPreviewFixture(published) {
     }
     if (resource === "issues/comments/17" && options.method === "PATCH") {
       patches.push(JSON.parse(options.body).body);
-      if (patches.length === 1) return Response.json({}, { status: 503 });
+      if (failFirstPatch && patches.length === 1) return Response.json({}, { status: 503 });
       comment.body = patches.at(-1);
       return Response.json(comment);
     }
@@ -189,11 +189,11 @@ function closedPreviewFixture(published) {
     return Response.json(records[resource]);
   };
   const run = () => runTrustedWorker(config, { fetchImpl, event: { workflow_run: { id: 7 } }, log: () => {} });
-  return { run, commits, patches, comments };
+  return { run, commits, patches, comments, comment };
 }
 
 test("the worker retries an existing removal comment after a successful deletion", async () => {
-  const { run, commits, patches, comments } = closedPreviewFixture(true);
+  const { run, commits, patches, comments } = closedPreviewFixture(true, { failFirstPatch: true });
   await assert.rejects(run, /HTTP 503/);
   assert.equal(commits.length, 1);
   assert.deepEqual(commits[0].fileChanges.deletions, [{ path: "pr-2/index.html" }]);
@@ -220,3 +220,24 @@ test("the worker leaves a closed PR with no preview or preview comment alone", a
   assert.deepEqual(patches, []);
   assert.deepEqual(comments, []);
 });
+
+for (const hasPreviewComment of [false, true]) {
+  test(
+    "the worker ignores quoted markers when closing a PR, preview comment present: " + hasPreviewComment,
+    async () => {
+      const { run, commits, patches, comments, comment } = closedPreviewFixture(false);
+      const quoted = "Release notes\n> <!-- pr-preview -->\n> Example";
+      comments.push({ id: 22, body: quoted, user: comment.user });
+      if (hasPreviewComment) {
+        comment.body = comment.body.replace("\n", "\r\n");
+        comments.push(comment);
+      }
+
+      await run();
+      assert.equal(comments[0].body, quoted);
+      assert.equal(patches.length, hasPreviewComment ? 1 : 0);
+      assert.deepEqual(commits, []);
+      if (hasPreviewComment) assert.match(comment.body, /was removed/);
+    },
+  );
+}

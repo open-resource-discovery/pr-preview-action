@@ -306,7 +306,7 @@ async function upsertComment(config, producer, client, result, files) {
       comment.user?.type === "Bot" &&
       comment.user.login === "github-actions[bot]" &&
       typeof comment.body === "string" &&
-      comment.body.includes(marker),
+      comment.body.split(/\r?\n/, 1)[0] === marker,
   );
   if (isClosed && !result.removed && !existing) return;
   if (existing) {

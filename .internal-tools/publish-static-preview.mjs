@@ -12,6 +12,27 @@ const COMMIT_MUTATION = `
     }
   }
 `;
+const PREVIEW_HISTORY = `
+  query PreviewHistory($owner: String!, $name: String!, $head: GitObjectID!, $path: String!) {
+    repository(owner: $owner, name: $name) {
+      object(oid: $head) {
+        ... on Commit {
+          oid
+          history(first: 1, path: $path) {
+            nodes {
+              oid
+              signature {
+                isValid
+                wasSignedByGitHub
+                state
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 function validatePath(value) {
@@ -38,6 +59,19 @@ export class GitHubApiError extends Error {
     this.name = "GitHubApiError";
     this.status = status;
     this.errors = errors;
+  }
+}
+
+function verifySignature(commit) {
+  validateOid(commit.oid, "preview commit OID");
+  if (
+    commit.signature?.isValid !== true ||
+    commit.signature?.wasSignedByGitHub !== true ||
+    commit.signature?.state !== "VALID"
+  ) {
+    throw new GitHubApiError(
+      `Preview commit ${commit.oid} did not receive a verified GitHub signature; check Enterprise web commit signing.`,
+    );
   }
 }
 
@@ -74,6 +108,20 @@ export function createApiClient(config, fetchImpl = globalThis.fetch) {
   const repository = config.repository.split("/").map(encodeURIComponent).join("/");
   return {
     get: (resource) => request(`${config.apiUrl}/repos/${repository}/${resource}`, "GET"),
+    async verifyPreview(head, path) {
+      // The branch tip may belong to another PR. Check the last change to this preview at the exact tree we read.
+      const [owner, name] = config.repository.split("/");
+      const result = await request(config.graphqlUrl, "POST", {
+        query: PREVIEW_HISTORY,
+        variables: { owner, name, head, path },
+      });
+      const snapshot = result.data?.repository?.object;
+      const commit = snapshot?.history?.nodes?.[0];
+      if (result.errors?.length || snapshot?.oid !== head || !commit) {
+        throw new GitHubApiError("Could not verify preview history at the requested branch head.");
+      }
+      verifySignature(commit);
+    },
     async commit(input) {
       const result = await request(config.graphqlUrl, "POST", { query: COMMIT_MUTATION, variables: { input } });
       if (result.errors?.length) {
@@ -84,16 +132,7 @@ export function createApiClient(config, fetchImpl = globalThis.fetch) {
       }
       const commit = result.data?.createCommitOnBranch?.commit;
       if (!commit) throw new GitHubApiError("GitHub did not return the new preview commit.");
-      validateOid(commit.oid, "preview commit OID");
-      if (
-        commit.signature?.isValid !== true ||
-        commit.signature?.wasSignedByGitHub !== true ||
-        commit.signature?.state !== "VALID"
-      ) {
-        throw new GitHubApiError(
-          `Preview commit ${commit.oid} did not receive a verified GitHub signature; check Enterprise web commit signing.`,
-        );
-      }
+      verifySignature(commit);
       return commit;
     },
   };
@@ -213,6 +252,10 @@ export async function publishFiles(
       pathPrefix: config.pathPrefix,
     });
     if (fileChanges.additions.length === 0 && fileChanges.deletions.length === 0) {
+      if (config.action !== "closed") {
+        const path = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
+        await client.verifyPreview(state.head, path);
+      }
       log("No changes to publish.");
 
       return { removed, changed: false, oid: state.head };

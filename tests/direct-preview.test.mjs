@@ -329,6 +329,70 @@ test("deploy: publishes files and creates comment", async () => {
   }
 });
 
+test("an unchanged preview must verify its publishing commit before reporting success", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "direct-preview-signature-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const buildDir = join(temp, "build");
+  await mkdir(buildDir);
+  await writeFile(join(buildDir, "index.html"), "Preview");
+  const file = (await readBuildDirectory(buildDir)).get("index.html");
+  const outputFile = join(temp, "output");
+  await writeFile(outputFile, "");
+  const config = makeConfig({ buildDir, pathPrefix: "docs", outputFile });
+  const api = makeApiMock({ exists: true, namespace: "docs" });
+  const valid = { isValid: true, wasSignedByGitHub: true, state: "VALID" };
+  let signature = { ...valid, isValid: false };
+  let head = COMMIT_OID;
+  let historyError = false;
+  const fetchImpl = async (url, options) => {
+    const target = new URL(url);
+    if (target.pathname === "/graphql") {
+      const { variables } = JSON.parse(options.body);
+      if (variables.input) {
+        const response = await api.fetchImpl(url, options);
+        const body = await response.json();
+        body.data.createCommitOnBranch.commit.signature = signature;
+        return Response.json(body);
+      }
+      assert.deepEqual(variables, { owner: "org", name: "pages", head, path: "docs/pr-5" });
+      const nodes = [{ oid: COMMIT_OID, signature }];
+      return Response.json({
+        data: { repository: { object: { oid: head, history: { nodes } } } },
+        ...(historyError ? { errors: [{ message: "Incomplete history" }] } : {}),
+      });
+    }
+    // GitHub has already written the files by the time the signature is checked.
+    if (api.commits.length && target.pathname.includes("/git/ref/")) {
+      return Response.json({ object: { sha: head } });
+    }
+    if (api.commits.length && target.searchParams.has("recursive")) {
+      return Response.json({ tree: [{ path: "index.html", type: "blob", mode: "100644", sha: file.oid }] });
+    }
+    return api.fetchImpl(url, options);
+  };
+  const run = (phase) => runDirectPreview({ ...config, phase }, { fetchImpl, log: () => {} });
+  await assert.rejects(run("publish"), /verified GitHub signature/);
+  assert.equal(api.commits.length, 1);
+  await assert.rejects(run("publish"), /verified GitHub signature/);
+  // A different preview can advance the shared branch in the meantime.
+  head = "b".repeat(40);
+  for (const invalid of [null, { ...valid, wasSignedByGitHub: false }, { ...valid, state: "UNKNOWN_KEY" }]) {
+    signature = invalid;
+    await assert.rejects(run("all"), /verified GitHub signature/);
+  }
+  signature = valid;
+  historyError = true;
+  await assert.rejects(run("all"), /verify preview history/);
+  assert.equal(await readFile(outputFile, "utf8"), "");
+  assert.equal(api.comments.length, 0);
+
+  historyError = false;
+  const result = await run("publish");
+  assert.equal(result.changed, false);
+  assert.equal(api.commits.length, 1);
+  assert.match(await readFile(outputFile, "utf8"), /^published=true$/m);
+});
+
 test("the example queues overlapping publishers for the same sticky comment", { timeout: 5000 }, async () => {
   const workflow = await readFile(new URL("../examples/pr-preview.yml", import.meta.url), "utf8");
   const publishJob = workflow.replace(/\r\n/g, "\n").split("\n  publish:\n")[1] ?? "";

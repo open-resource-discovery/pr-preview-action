@@ -1,7 +1,12 @@
+import re
 import unittest
 from pathlib import Path
 
 ACTION = Path(__file__).resolve().parents[1] / "action.yml"
+TOKEN_OUTPUT = re.compile(
+    r"\b(?:echo|printf)\b[^\r\n]*\b(?:PUBLICATION_TOKEN|SOURCE_TOKEN|GITHUB_TOKEN|inputs\.token|github\.token)\b",
+    re.IGNORECASE,
+)
 
 
 class TestRemovePreview(unittest.TestCase):
@@ -56,8 +61,16 @@ class TestRemovePreview(unittest.TestCase):
         self.assertNotIn("npm run build", remove_block)
 
     def test_publication_token_not_logged(self) -> None:
-        """Token is passed as an env variable, never echoed or used in a URL."""
-        self.assertNotIn("echo.*TOKEN", self.text)
+        """The publication token belongs in the environment, not in shell output."""
+        self.assertIn("PUBLICATION_TOKEN: ${{ inputs.token || github.token }}", self.text)
+        self.assertNotRegex(self.text, TOKEN_OUTPUT)
+
+    def test_token_output_guard(self) -> None:
+        safe = "PUBLICATION_TOKEN: ${{ inputs.token }}\nrun: echo ready"
+        self.assertNotRegex(safe, TOKEN_OUTPUT)
+        for command in ('echo "$PUBLICATION_TOKEN"', 'printf "%s" "${PUBLICATION_TOKEN}"'):
+            with self.subTest(command=command):
+                self.assertRegex(safe + "\n" + command, TOKEN_OUTPUT)
 
 
 if __name__ == "__main__":
