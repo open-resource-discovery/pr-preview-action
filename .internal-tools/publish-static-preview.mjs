@@ -234,7 +234,13 @@ export async function publishFiles(
       return { removed, changed: true, oid: commit.oid };
     } catch (error) {
       if (!isStaleHead(error)) throw error;
-      if (attempt === 5) throw new Error("Pages branch kept changing; failed to publish the preview after 5 attempts.");
+      if (attempt === 5) {
+        if (config.action === "closed") {
+          const latest = await readPreviewState(client, config);
+          if (!latest.exists) return { removed, changed: false, oid: latest.head };
+        }
+        throw new Error("Pages branch kept changing; failed to publish the preview after 5 attempts.");
+      }
       log(`Pages branch changed; rebuilding the preview diff (attempt ${attempt + 1}).`);
       await sleep(1000);
     }

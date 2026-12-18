@@ -163,7 +163,8 @@ function makeApiMock({
   namespace = "",
   prState = "open",
   prHeadSha = SHA,
-  stale = false,
+  staleAttempts = 0,
+  removedByOther = false,
   prDraft = false,
   failFirstPatch = false,
 } = {}) {
@@ -173,6 +174,7 @@ function makeApiMock({
   const commits = [];
   const patches = [];
   let previewExists = exists;
+  const refReads = [];
 
   async function fetchImpl(url, options) {
     const method = options?.method ?? "GET";
@@ -182,7 +184,7 @@ function makeApiMock({
       const input = JSON.parse(options.body).variables.input;
       commits.push(input);
       const body =
-        stale && commits.length === 1
+        commits.length <= staleAttempts
           ? { errors: [{ type: "STALE_DATA", message: "Branch moved" }] }
           : {
               data: {
@@ -194,12 +196,15 @@ function makeApiMock({
                 },
               },
             };
-      if (prState === "closed" && !body.errors) previewExists = false;
+      if (prState === "closed" && (!body.errors || (removedByOther && commits.length === staleAttempts))) {
+        previewExists = false;
+      }
       return new Response(JSON.stringify(body));
     }
 
     if (method === "GET" && urlStr.includes("/git/ref/")) {
-      const sha = commits.length ? "b".repeat(40) : SHA;
+      const sha = (10 + refReads.length).toString(16).repeat(40);
+      refReads.push(sha);
       return new Response(JSON.stringify({ object: { sha } }));
     }
     if (method === "GET" && urlStr.endsWith("/user")) {
@@ -257,7 +262,7 @@ function makeApiMock({
     return new Response(JSON.stringify({}), { status: 404 });
   }
 
-  return { fetchImpl, commits, comments, patches };
+  return { fetchImpl, commits, comments, patches, refReads };
 }
 
 function makeConfig(overrides = {}) {
@@ -461,6 +466,36 @@ test("cleanup: no-op when preview does not exist", async () => {
   }
 });
 
+for (const removedByOther of [true, false]) {
+  const outcome = removedByOther ? "gone" : "still present";
+  test("cleanup: rechecks the branch after five conflicts, preview " + outcome, async () => {
+    const mock = makeApiMock({ exists: true, prState: "closed", staleAttempts: 5, removedByOther });
+    mock.comments.push({
+      id: 42,
+      body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/pages/pr-5/",
+      user: { id: 41898282, login: "github-actions[bot]", type: "Bot" },
+    });
+    const config = makeConfig({ prAction: "closed" });
+    const run = () => runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+
+    if (removedByOther) {
+      const result = await run();
+      assert.equal(result.removed, true);
+      assert.equal(result.changed, false);
+      assert.equal(result.oid, mock.refReads.at(-1));
+      assert.deepEqual(mock.patches, [42]);
+      assert.match(mock.comments[0].body, /was removed/);
+    } else {
+      await assert.rejects(run, /failed to publish the preview after 5 attempts/);
+      assert.deepEqual(mock.patches, []);
+      assert.match(mock.comments[0].body, /PR Preview: https/);
+    }
+    assert.equal(mock.comments.length, 1);
+    assert.equal(mock.commits.length, 5);
+    assert.equal(mock.refReads.length, 6);
+  });
+}
+
 test("cleanup: retries an existing removal comment after a successful deletion", async () => {
   const mock = makeApiMock({ exists: true, prState: "closed", failFirstPatch: true });
   mock.comments.push({
@@ -558,7 +593,7 @@ test("handles stale head OID on publish with retry", async () => {
   const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
   try {
     await writeFile(join(dir, "index.html"), "<html></html>");
-    const mock = makeApiMock({ stale: true });
+    const mock = makeApiMock({ staleAttempts: 1 });
     const config = makeConfig({ buildDir: dir });
     const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
     assert.equal(result.changed, true);
