@@ -230,7 +230,7 @@ export async function upsertDirectComment(config, action, removed, files, fetchI
     return ownId === null ? user?.type === "Bot" && user.login === "github-actions[bot]" : user?.id === ownId;
   });
   const existing =
-    ownedComments.find(({ body }) => body.includes(marker)) ??
+    ownedComments.find(({ body }) => body.split(/\r?\n/, 1)[0] === marker) ??
     ownedComments.find(({ body }) => body.trimEnd().endsWith("\n" + legacyMarker));
 
   if (isClosed) {

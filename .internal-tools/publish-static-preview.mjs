@@ -172,7 +172,7 @@ export function buildFileChanges({ pr, action, files, state, pathPrefix = "" }) 
       .some((part) => /^pr-[1-9]\d*$/.test(part));
     if (!desired.has(file) && (action === "closed" || !nestedPreview)) deletions.push({ path: prefix + file });
   }
-  if (!state.hasNojekyll) additions.push({ path: ".nojekyll", contents: "" });
+  if (action !== "closed" && !state.hasNojekyll) additions.push({ path: ".nojekyll", contents: "" });
   additions.sort((a, b) => a.path.localeCompare(b.path));
   deletions.sort((a, b) => a.path.localeCompare(b.path));
   return { additions, deletions };

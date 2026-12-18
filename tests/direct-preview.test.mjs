@@ -496,6 +496,25 @@ for (const removedByOther of [true, false]) {
   });
 }
 
+test("cleanup: ignores a quoted marker in another comment from the same bot", async () => {
+  const mock = makeApiMock({ prState: "closed" });
+  const user = { id: 41898282, login: "github-actions[bot]", type: "Bot" };
+  const unrelated = "Release notes\n> <!-- pr-preview -->\n> Example";
+  mock.comments.push({ id: 12, body: unrelated, user });
+  const config = makeConfig({ prAction: "closed" });
+  const run = () => runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+
+  await run();
+  assert.deepEqual(mock.patches, []);
+  assert.equal(mock.comments.length, 1);
+
+  mock.comments.push({ id: 42, body: "<!-- pr-preview -->\r\nPR Preview: https://org.github.io/pages/pr-5/", user });
+  await run();
+  assert.deepEqual(mock.patches, [42]);
+  assert.equal(mock.comments[0].body, unrelated);
+  assert.match(mock.comments[1].body, /was removed/);
+});
+
 test("cleanup: retries an existing removal comment after a successful deletion", async () => {
   const mock = makeApiMock({ exists: true, prState: "closed", failFirstPatch: true });
   mock.comments.push({

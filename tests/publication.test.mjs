@@ -86,6 +86,17 @@ test("cleanup removes only this PR namespace and skips a nonexistent preview", a
   assert.equal(empty.commits.length, 0);
 });
 
+test("cleanup: missing root marker is created only on publish", () => {
+  const state = { hasNojekyll: false, files: new Map([["old.html", { oid: SHA }]]) };
+  const options = { ...config, pathPrefix: "docs", state };
+  const cleanup = buildFileChanges({ ...options, action: "closed", files: new Map() });
+  assert.deepEqual(cleanup.additions, []);
+  assert.deepEqual(cleanup.deletions, [{ path: "docs/pr-2/old.html" }]);
+
+  const publish = buildFileChanges({ ...options, files });
+  assert.ok(publish.additions.some((entry) => entry.path === ".nojekyll"));
+});
+
 test("keeps unchanged executable preview files without writing a replacement", () => {
   const path = "assets/example.sh";
   const state = {
