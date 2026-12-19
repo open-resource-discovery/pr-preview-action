@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import yauzl from "yauzl";
 
+// Keep a leading BOM visible to JSON.parse.
+const jsonDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export const DEFAULT_LIMITS = Object.freeze({
   compressedBytes: 128 * 1024 * 1024,
   unpackedBytes: 512 * 1024 * 1024,
@@ -141,6 +144,7 @@ export async function readStaticArchive(buffer, options = {}) {
   boundedSize(buffer.length, limits.compressedBytes, "compressed size");
   const allowedPaths = options.allowedPaths ? new Set(options.allowedPaths) : null;
   if (allowedPaths) for (const name of allowedPaths) safeArchivePath(name);
+  const jsonDirectory = options.jsonPathPrefix ? safeArchivePath(options.jsonPathPrefix, true) + "/" : "";
   const zip = await openZip(buffer);
   try {
     const entries = await inspectEntries(zip, limits, allowedPaths, options.allowedPattern);
@@ -151,9 +155,9 @@ export async function readStaticArchive(buffer, options = {}) {
       const content = await readEntry(zip, entry, limits.fileBytes);
       actualBytes += content.length;
       boundedSize(actualBytes, limits.unpackedBytes, "unpacked size");
-      if (options.jsonOnly || (options.jsonPathPrefix && name.startsWith(options.jsonPathPrefix))) {
+      if (options.jsonOnly || (jsonDirectory && name.startsWith(jsonDirectory))) {
         try {
-          JSON.parse(content.toString("utf8"));
+          JSON.parse(jsonDecoder.decode(content));
         } catch {
           throw new Error("Artifact contains invalid JSON data");
         }

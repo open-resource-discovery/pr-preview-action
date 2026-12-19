@@ -86,6 +86,30 @@ test("cleanup removes only this PR namespace and skips a nonexistent preview", a
   assert.equal(empty.commits.length, 0);
 });
 
+test("cleanup: missing root marker is created only on publish", () => {
+  const state = { hasNojekyll: false, files: new Map([["old.html", { oid: SHA }]]) };
+  const options = { ...config, pathPrefix: "docs", state };
+  const cleanup = buildFileChanges({ ...options, action: "closed", files: new Map() });
+  assert.deepEqual(cleanup.additions, []);
+  assert.deepEqual(cleanup.deletions, [{ path: "docs/pr-2/old.html" }]);
+
+  const publish = buildFileChanges({ ...options, files });
+  assert.ok(publish.additions.some((entry) => entry.path === ".nojekyll"));
+});
+
+test("keeps unchanged executable preview files without writing a replacement", () => {
+  const path = "assets/example.sh";
+  const state = {
+    hasNojekyll: true,
+    files: new Map([[path, { oid: SHA, mode: "100755" }]]),
+  };
+  const desired = new Map([[path, { oid: SHA, contents: "aGVsbG8=" }]]);
+
+  assert.deepEqual(buildFileChanges({ ...config, files: desired, state }), { additions: [], deletions: [] });
+  desired.set(path, { oid: "b".repeat(40), contents: "d29ybGQ=" });
+  assert.throws(() => buildFileChanges({ ...config, files: desired, state }), /Unsupported existing preview file mode/);
+});
+
 test("updates preserve existing nested previews while close cleanup removes the whole PR", () => {
   const state = {
     hasNojekyll: true,

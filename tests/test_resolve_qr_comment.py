@@ -91,7 +91,7 @@ class TestResolveQrComment(unittest.TestCase):
             "--target-repo",
             "CPA/pr-preview",
             "--target-branch",
-            "main",
+            "preview/next+pages#1",
             "--preview-target-folder",
             "pr-preview-lab/pr-15",
             "--preview-url",
@@ -102,7 +102,7 @@ class TestResolveQrComment(unittest.TestCase):
 
         self.assertEqual(
             data["qr_code_url"],
-            "../../../CPA/pr-preview/blob/main/pr-preview-lab/pr-15/pr-preview-qr.png?raw=true",
+            "../../../CPA/pr-preview/blob/preview/next%2Bpages%231/pr-preview-lab/pr-15/pr-preview-qr.png?raw=true",
         )
 
     def test_disabled_qr_returns_empty_values(self) -> None:
