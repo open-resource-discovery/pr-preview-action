@@ -59,9 +59,11 @@ export function loadDirectConfig(env = process.env) {
   if (pagesBaseUrl) httpsUrl(pagesBaseUrl, "Pages URL");
 
   const configuredHeader = env.COMMENT_HEADER || "pr-preview";
-  const commentHeader = configuredHeader.trim();
+  let commentHeader = configuredHeader.trim();
   if (!commentHeader || configuredHeader.length > 128 || /[^A-Za-z0-9_ -]/.test(configuredHeader)) {
-    throw new Error("Invalid comment marker");
+    if (prAction !== "closed") throw new Error("Invalid comment marker");
+    // Clean up the files without falling back to another comment's marker.
+    commentHeader = null;
   }
 
   const pathPrefix = env.PREVIEW_PATH_PREFIX || "";
@@ -271,7 +273,9 @@ export async function runDirectPreview(config, { fetchImpl = globalThis.fetch, l
     result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
   }
 
-  if (!result.skipped && phase !== "publish") {
+  if (config.commentHeader === null) {
+    log("Invalid comment marker. Skipping comment update.");
+  } else if (!result.skipped && phase !== "publish") {
     const previewUrl = await upsertDirectComment(
       config,
       config.prAction,

@@ -278,6 +278,7 @@ runs:
         TARGET_BRANCH: ${{ inputs.target-branch }}
         PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}
         PAGES_BASE_URL: ${{ inputs.pages-base-url }}
+        COMMENT_HEADER: ${{ inputs.comment-header }}
         BUILD_DIR: ${{ github.workspace }}/${{ steps.prepare.outputs.folder }}
         GITHUB_TOKEN: ${{ github.token }}
         PUBLICATION_TOKEN: ${{ inputs.token || github.token }}

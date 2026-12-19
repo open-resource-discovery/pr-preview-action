@@ -278,7 +278,7 @@ async function saveValidatedFiles(files, root) {
   return directory;
 }
 
-async function upsertComment(config, producer, client, result, files) {
+async function upsertComment(config, producer, client, result, files, beforeWrite) {
   const marker = "<!-- " + config.commentHeader + " -->";
   const prefix = config.pathPrefix ? config.pathPrefix + "/" : "";
   const previewUrl = config.pagesBaseUrl.replace(/\/+$/, "") + "/" + prefix + "pr-" + producer.pr.number + "/";
@@ -308,13 +308,17 @@ async function upsertComment(config, producer, client, result, files) {
       typeof comment.body === "string" &&
       comment.body.split(/\r?\n/, 1)[0] === marker,
   );
-  if (isClosed && !result.removed && !existing) return;
+  if (isClosed) {
+    if (!result.removed && !existing) return {};
+    if (existing?.body === body) return { previewUrl };
+  }
+  if (!(await beforeWrite())) return { skipped: true };
   if (existing) {
-    if (!isClosed || existing.body !== body) await client.request("issues/comments/" + existing.id, "PATCH", { body });
+    await client.request("issues/comments/" + existing.id, "PATCH", { body });
   } else {
     await client.request("issues/" + producer.pr.number + "/comments", "POST", { body });
   }
-  return previewUrl;
+  return { previewUrl };
 }
 
 export async function runTrustedWorker(config, { fetchImpl = globalThis.fetch, event, log = console.log } = {}) {
@@ -354,7 +358,8 @@ export async function runTrustedWorker(config, { fetchImpl = globalThis.fetch, e
   };
   const result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
   if (result.skipped || !(await stillCurrent())) return { skipped: true };
-  const previewUrl = await upsertComment(config, producer, client, result, files);
+  const { previewUrl, skipped } = await upsertComment(config, producer, client, result, files, stillCurrent);
+  if (skipped) return { skipped: true };
   if (config.outputFile)
     await appendFile(config.outputFile, "removed=" + result.removed + "\npreview-url=" + (previewUrl || "") + "\n");
   return { ...result, previewUrl };

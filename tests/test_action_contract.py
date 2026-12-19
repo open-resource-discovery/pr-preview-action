@@ -129,6 +129,7 @@ class TestActionContract(unittest.TestCase):
             step = self.text.split(f"    - name: {name}\n", 1)[1].split("\n    - name:", 1)[0]
             with self.subTest(step=name):
                 self.assertIn("PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}", step)
+                self.assertIn("COMMENT_HEADER: ${{ inputs.comment-header }}", step)
 
     def test_forks_and_privileged_events_are_skipped(self) -> None:
         for event, repo, action in (

@@ -457,6 +457,24 @@ test("adding the Pages marker rechecks the preview signature after the branch mo
   assert.match(await readFile(outputFile, "utf8"), /^published=true$/m);
 });
 
+for (const phase of ["publish", "all"]) {
+  test("an empty build preserves the existing preview in phase " + phase, async (t) => {
+    const temp = await mkdtemp(join(tmpdir(), "direct-preview-empty-"));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const buildDir = join(temp, "build");
+    await mkdir(buildDir);
+    const outputFile = join(temp, "output");
+    await writeFile(outputFile, "");
+    const api = makeApiMock({ exists: true });
+    const config = makeConfig({ buildDir, outputFile, phase });
+    await assert.rejects(runDirectPreview(config, { fetchImpl: api.fetchImpl, log: () => {} }), /empty preview/);
+    assert.deepEqual(api.commits, []);
+    assert.deepEqual(api.comments, []);
+    assert.deepEqual(api.patches, []);
+    assert.equal(await readFile(outputFile, "utf8"), "");
+  });
+}
+
 test("an empty first upload cannot publish just the Pages marker", async (t) => {
   const { api, run, outputFile } = await previewWithoutMarker(t, { exists: false });
   await assert.rejects(run("publish"), /empty preview/);
@@ -1086,6 +1104,44 @@ test("loadDirectConfig: rejects invalid comment header", () => {
   assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "a".repeat(129) }), /Invalid comment marker/);
   assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "   " }), /Invalid comment marker/);
   assert.throws(() => loadDirectConfig({ ...BASE_ENV, COMMENT_HEADER: "Docs\nPreview" }), /Invalid comment marker/);
+});
+
+test("publish: an invalid comment header prevents the first preview commit", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-preview-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "index.html"), "Preview");
+  const mock = makeApiMock();
+  const env = { ...BASE_ENV, BUILD_DIR: dir, DIRECT_PREVIEW_PHASE: "publish", COMMENT_HEADER: "bad header!" };
+  const run = async () => runDirectPreview(loadDirectConfig(env), { fetchImpl: mock.fetchImpl, log: () => {} });
+
+  await assert.rejects(run, /Invalid comment marker/);
+  assert.deepEqual(mock.commits, []);
+  assert.deepEqual(mock.comments, []);
+});
+
+test("cleanup: an invalid comment header still permits verified removal without touching comments", async () => {
+  const config = loadDirectConfig({ ...BASE_ENV, PR_ACTION: "closed", COMMENT_HEADER: "bad header!" });
+  const original = {
+    id: 42,
+    body: "<!-- pr-preview -->\nPR Preview: https://org.github.io/repo/pr-5/",
+    user: { id: 41898282, login: "github-actions[bot]", type: "Bot" },
+  };
+  for (const prState of ["open", "closed"]) {
+    const mock = makeApiMock({ exists: true, prState });
+    mock.comments.push(structuredClone(original));
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+
+    assert.deepEqual(mock.comments, [original]);
+    assert.deepEqual(mock.patches, []);
+    if (prState === "open") {
+      assert.equal(result.skipped, true);
+      assert.deepEqual(mock.commits, []);
+    } else {
+      assert.equal(result.removed, true);
+      assert.equal(mock.commits.length, 1);
+      assert.deepEqual(mock.commits[0].fileChanges.deletions, [{ path: "pr-5/index.html" }]);
+    }
+  }
 });
 
 test("loadDirectConfig: accepts custom TARGET_REPOSITORY", () => {

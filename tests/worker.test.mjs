@@ -109,7 +109,7 @@ test("stages only verified JSON from current schedule and default-branch push ru
   }
 });
 
-function closedPreviewFixture(published, { failFirstPatch = false } = {}) {
+function closedPreviewFixture(published, { failFirstPatch = false, reopenOnList = false } = {}) {
   const repo = { id: 123, full_name: "ORD/repo", default_branch: "main" };
   const config = loadWorkerConfig({
     GITHUB_API_URL: "https://api.example.test",
@@ -185,6 +185,7 @@ function closedPreviewFixture(published, { failFirstPatch = false } = {}) {
     if (resource === "git/ref/heads/gh-pages") {
       return Response.json({ object: { sha: hasPreview ? SHA : replacementHead } });
     }
+    if (reopenOnList && resource === "issues/2/comments") records["pulls/2"].state = "open";
     assert.ok(resource in records, resource);
     return Response.json(records[resource]);
   };
@@ -208,6 +209,28 @@ test("the worker retries an existing removal comment after a successful deletion
   await run();
   assert.equal(commits.length, 1);
   assert.equal(patches.length, 2);
+});
+
+test("the worker preserves the preview comment if the PR reopens during lookup", async () => {
+  const { run, commits, patches, comments, comment } = closedPreviewFixture(false, { reopenOnList: true });
+  comments.push(comment);
+  const original = comment.body;
+
+  const result = await run();
+  assert.deepEqual(patches, []);
+  assert.deepEqual(commits, []);
+  assert.equal(comment.body, original);
+  assert.equal(result.skipped, true);
+});
+
+test("the worker skips posting a removal comment if the PR reopens after deletion", async () => {
+  const { run, commits, patches, comments } = closedPreviewFixture(true, { reopenOnList: true });
+  comments.length = 0;
+
+  const result = await run();
+  assert.equal(commits.length, 1);
+  assert.deepEqual(patches, []);
+  assert.equal(result.skipped, true);
 });
 
 test("the worker leaves a closed PR with no preview or preview comment alone", async () => {

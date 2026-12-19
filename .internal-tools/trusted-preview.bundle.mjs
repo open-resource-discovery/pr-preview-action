@@ -1826,6 +1826,7 @@ async function publishFiles(config, files, {
     removed ||= config.action === "closed" && state.exists;
     if (config.action === "closed" && !state.exists) return { removed, changed: false, oid: state.head };
     if (!await beforeCommit()) return { skipped: true, removed: false, changed: false, oid: state.head };
+    if (config.action !== "closed" && files.size === 0) throw new Error("Cannot publish an empty preview.");
     const fileChanges = buildFileChanges({
       pr: config.pr,
       action: config.action,
@@ -1835,7 +1836,6 @@ async function publishFiles(config, files, {
     });
     const previewUnchanged = fileChanges.deletions.length === 0 && fileChanges.additions.every(({ path: path2 }) => path2 === ".nojekyll");
     if (config.action !== "closed" && previewUnchanged) {
-      if (!state.exists) throw new Error("Cannot publish an empty preview.");
       const path2 = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
       await client.verifyPreview(state.head, path2);
     }
@@ -2084,7 +2084,7 @@ async function saveValidatedFiles(files, root) {
   }
   return directory;
 }
-async function upsertComment(config, producer, client, result, files) {
+async function upsertComment(config, producer, client, result, files, beforeWrite) {
   const marker = "<!-- " + config.commentHeader + " -->";
   const prefix = config.pathPrefix ? config.pathPrefix + "/" : "";
   const previewUrl = config.pagesBaseUrl.replace(/\/+$/, "") + "/" + prefix + "pr-" + producer.pr.number + "/";
@@ -2104,13 +2104,17 @@ async function upsertComment(config, producer, client, result, files) {
   const existing = comments.find(
     (comment) => comment.user?.type === "Bot" && comment.user.login === "github-actions[bot]" && typeof comment.body === "string" && comment.body.split(/\r?\n/, 1)[0] === marker
   );
-  if (isClosed && !result.removed && !existing) return;
+  if (isClosed) {
+    if (!result.removed && !existing) return {};
+    if (existing?.body === body) return { previewUrl };
+  }
+  if (!await beforeWrite()) return { skipped: true };
   if (existing) {
-    if (!isClosed || existing.body !== body) await client.request("issues/comments/" + existing.id, "PATCH", { body });
+    await client.request("issues/comments/" + existing.id, "PATCH", { body });
   } else {
     await client.request("issues/" + producer.pr.number + "/comments", "POST", { body });
   }
-  return previewUrl;
+  return { previewUrl };
 }
 async function runTrustedWorker(config, { fetchImpl = globalThis.fetch, event, log = console.log } = {}) {
   const payload = event || JSON.parse(await readFile(config.eventPath, "utf8"));
@@ -2142,7 +2146,8 @@ async function runTrustedWorker(config, { fetchImpl = globalThis.fetch, event, l
   };
   const result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
   if (result.skipped || !await stillCurrent()) return { skipped: true };
-  const previewUrl = await upsertComment(config, producer, client, result, files);
+  const { previewUrl, skipped } = await upsertComment(config, producer, client, result, files, stillCurrent);
+  if (skipped) return { skipped: true };
   if (config.outputFile)
     await appendFile(config.outputFile, "removed=" + result.removed + "\npreview-url=" + (previewUrl || "") + "\n");
   return { ...result, previewUrl };

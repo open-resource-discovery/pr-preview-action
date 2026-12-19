@@ -244,6 +244,8 @@ export async function publishFiles(
     removed ||= config.action === "closed" && state.exists;
     if (config.action === "closed" && !state.exists) return { removed, changed: false, oid: state.head };
     if (!(await beforeCommit())) return { skipped: true, removed: false, changed: false, oid: state.head };
+    // An empty build must never be treated as a request to delete the existing preview.
+    if (config.action !== "closed" && files.size === 0) throw new Error("Cannot publish an empty preview.");
     const fileChanges = buildFileChanges({
       pr: config.pr,
       action: config.action,
@@ -255,7 +257,6 @@ export async function publishFiles(
     const previewUnchanged =
       fileChanges.deletions.length === 0 && fileChanges.additions.every(({ path }) => path === ".nojekyll");
     if (config.action !== "closed" && previewUnchanged) {
-      if (!state.exists) throw new Error("Cannot publish an empty preview.");
       const path = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
       await client.verifyPreview(state.head, path);
     }
