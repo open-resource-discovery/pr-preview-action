@@ -367,7 +367,6 @@ runs:
         TARGET_REPOSITORY: ${{ steps.setup.outputs.target_repo }}
         TARGET_BRANCH: ${{ inputs.target-branch }}
         PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}
-        PAGES_BASE_URL: ${{ inputs.pages-base-url }}
         COMMENT_HEADER: ${{ inputs.comment-header }}
         COMMENT_TITLE: ${{ inputs.comment-title }}
         COMMENT_FOOTER: ${{ inputs.comment-footer }}

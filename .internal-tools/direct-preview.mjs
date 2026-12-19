@@ -55,7 +55,7 @@ export function loadDirectConfig(env = process.env) {
     throw new Error("Invalid target branch");
   }
 
-  const pagesBaseUrl = env.PAGES_BASE_URL || "";
+  const pagesBaseUrl = prAction === "closed" ? "" : env.PAGES_BASE_URL || "";
   if (pagesBaseUrl) httpsUrl(pagesBaseUrl, "Pages URL");
 
   const configuredHeader = env.COMMENT_HEADER || "pr-preview";

@@ -130,6 +130,7 @@ class TestActionContract(unittest.TestCase):
             with self.subTest(step=name):
                 self.assertIn("PREVIEW_PATH_PREFIX: ${{ steps.setup.outputs.umbrella_dir }}", step)
                 self.assertIn("COMMENT_HEADER: ${{ inputs.comment-header }}", step)
+                self.assertEqual("PAGES_BASE_URL:" in step, name != "Remove preview and comment (API)")
 
     def test_forks_and_privileged_events_are_skipped(self) -> None:
         for event, repo, action in (

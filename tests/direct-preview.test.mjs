@@ -1119,6 +1119,43 @@ test("publish: an invalid comment header prevents the first preview commit", asy
   assert.deepEqual(mock.comments, []);
 });
 
+test("cleanup: an old HTTP Pages URL does not block removal or override a reopened PR", async () => {
+  const env = { ...BASE_ENV, PAGES_BASE_URL: "http://pages.example.test" };
+  const config = loadDirectConfig({ ...env, PR_ACTION: "closed" });
+  const original = {
+    id: 42,
+    body: "<!-- pr-preview -->\nPR Preview: http://pages.example.test/pr-5/",
+    user: { id: 41898282, login: "github-actions[bot]", type: "Bot" },
+  };
+  for (const prState of ["open", "closed"]) {
+    const mock = makeApiMock({ exists: true, prState });
+    mock.comments.push(structuredClone(original));
+    const result = await runDirectPreview(config, { fetchImpl: mock.fetchImpl, log: () => {} });
+    if (prState === "open") {
+      assert.equal(result.skipped, true);
+      assert.deepEqual(mock.commits, []);
+      assert.deepEqual(mock.patches, []);
+      assert.deepEqual(mock.comments, [original]);
+    } else {
+      assert.equal(result.removed, true);
+      assert.equal(mock.commits.length, 1);
+      assert.deepEqual(mock.commits[0].fileChanges.deletions, [{ path: "pr-5/index.html" }]);
+      assert.equal(mock.comments.length, 1);
+      assert.equal(mock.comments[0].id, original.id);
+      assert.equal(mock.comments[0].body, "<!-- pr-preview -->\nPR Preview was removed because this PR is closed.");
+    }
+  }
+});
+
+test("publish: an HTTP Pages URL is rejected before the first write", async () => {
+  const mock = makeApiMock();
+  const env = { ...BASE_ENV, DIRECT_PREVIEW_PHASE: "publish", PAGES_BASE_URL: "http://pages.example.test" };
+  const run = async () => runDirectPreview(loadDirectConfig(env), { fetchImpl: mock.fetchImpl, log: () => {} });
+  await assert.rejects(run, /Invalid Pages URL/);
+  assert.deepEqual(mock.commits, []);
+  assert.deepEqual(mock.comments, []);
+});
+
 test("cleanup: an invalid comment header still permits verified removal without touching comments", async () => {
   const config = loadDirectConfig({ ...BASE_ENV, PR_ACTION: "closed", COMMENT_HEADER: "bad header!" });
   const original = {
