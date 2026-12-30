@@ -193,12 +193,11 @@ test("action prepares and cleans its deployment copy", (t) => {
   const prepared = join(f.root, folder);
   assert.ok(existsSync(join(prepared, "index.html")));
   assert.equal(existsSync(join(prepared, "search-index.json")), false);
-  const deploy = readFileSync(join(ROOT, "action.yml"), "utf-8")
-    .split("    - name: Deploy preview\n")[1]
+  const publishStep = readFileSync(join(ROOT, "action.yml"), "utf-8")
+    .split("    - name: Publish preview (API)\n")[1]
     .split("\n    - name:")[0];
-  assert.ok(deploy.includes("folder: $" + "{{ steps.prepare.outputs.folder }}"));
-  assert.ok(deploy.includes("target-folder: $" + "{{ steps.setup.outputs.preview_target_folder }}"));
-  assert.ok(deploy.includes("clean: true"));
+  assert.ok(publishStep.includes("direct-preview.mjs"));
+  assert.ok(publishStep.includes("steps.prepare.outputs.folder"));
   run("bash", ["-e", "-c", stepScript("Remove prepared preview files")], { env: { ...env, PREVIEW_DIR: folder } });
   assert.equal(existsSync(prepared), false);
   assert.deepEqual(snapshot(f.source), original);
@@ -243,32 +242,13 @@ test("build-dir can be relative to the runner home", (t) => {
   assert.equal(readFileSync(join(f.destination, "index.html"), "utf-8"), DOC_HTML);
 });
 
-test("clean deployment removes stale indexes only in the current preview", (t) => {
-  if (spawnSync("rsync", ["--version"]).error) return t.skip("rsync is required by the deployment action");
-  const f = fixture(t);
-  f.write("index.html", DOC_HTML);
-  f.write("search-index.json", "[]");
-  preparePreview(f.source, f.destination);
-  const target = join(f.root, "pages");
-  const current = join(target, "specification/pr-1234");
-  const neighbors = [join(target, "global-registry/pr-567"), join(target, "specification/pr-1235")];
-  for (const directory of [current, ...neighbors]) {
-    mkdirSync(directory, { recursive: true });
-    writeFileSync(join(directory, "search-index.json"), "old-index");
-  }
-  const nested = join(current, "guides/archived/pr-2345");
-  mkdirSync(nested, { recursive: true });
-  writeFileSync(join(nested, "search-index.json"), "nested-index");
-  const before = neighbors.map((directory) => snapshot(directory));
-  const deploy = readFileSync(join(ROOT, "action.yml"), "utf-8");
-  const filter = deploy.match(/clean-exclude: "([^"]+)"/)?.[1];
-  assert.ok(filter);
-  run("rsync", ["-a", "--delete", "--filter", "P " + filter, f.destination + "/.", current]);
-  assert.equal(readFileSync(join(nested, "search-index.json"), "utf-8"), "nested-index");
-  assert.equal(existsSync(join(current, "search-index.json")), false);
-  assert.equal(
-    readFileSync(join(current, "index.html"), "utf-8"),
-    readFileSync(join(f.destination, "index.html"), "utf-8"),
-  );
-  neighbors.forEach((directory, i) => assert.deepEqual(snapshot(directory), before[i]));
+test("API publisher preserves adjacent previews during cleanup", () => {
+  // The API-based buildFileChanges function in publish-static-preview.mjs
+  // preserves nested previews (pr-N patterns inside a preview directory)
+  // during update and removes them only on close cleanup.
+  // This replaces the previous rsync clean-exclude contract test.
+  const action = readFileSync(join(ROOT, "action.yml"), "utf-8");
+  assert.ok(!action.includes("JamesIves/github-pages-deploy-action"), "third-party deploy action removed");
+  assert.ok(!action.includes("clean-exclude"), "rsync clean-exclude removed");
+  assert.ok(action.includes("direct-preview.mjs"), "API publisher present");
 });

@@ -12,6 +12,27 @@ const COMMIT_MUTATION = `
     }
   }
 `;
+const PREVIEW_HISTORY = `
+  query PreviewHistory($owner: String!, $name: String!, $head: GitObjectID!, $path: String!) {
+    repository(owner: $owner, name: $name) {
+      object(oid: $head) {
+        ... on Commit {
+          oid
+          history(first: 1, path: $path) {
+            nodes {
+              oid
+              signature {
+                isValid
+                wasSignedByGitHub
+                state
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 function validatePath(value) {
@@ -38,6 +59,19 @@ export class GitHubApiError extends Error {
     this.name = "GitHubApiError";
     this.status = status;
     this.errors = errors;
+  }
+}
+
+function verifySignature(commit) {
+  validateOid(commit.oid, "preview commit OID");
+  if (
+    commit.signature?.isValid !== true ||
+    commit.signature?.wasSignedByGitHub !== true ||
+    commit.signature?.state !== "VALID"
+  ) {
+    throw new GitHubApiError(
+      `Preview commit ${commit.oid} did not receive a verified GitHub signature; check Enterprise web commit signing.`,
+    );
   }
 }
 
@@ -74,6 +108,20 @@ export function createApiClient(config, fetchImpl = globalThis.fetch) {
   const repository = config.repository.split("/").map(encodeURIComponent).join("/");
   return {
     get: (resource) => request(`${config.apiUrl}/repos/${repository}/${resource}`, "GET"),
+    async verifyPreview(head, path) {
+      // The branch tip may belong to another PR. Check the last change to this preview at the exact tree we read.
+      const [owner, name] = config.repository.split("/");
+      const result = await request(config.graphqlUrl, "POST", {
+        query: PREVIEW_HISTORY,
+        variables: { owner, name, head, path },
+      });
+      const snapshot = result.data?.repository?.object;
+      const commit = snapshot?.history?.nodes?.[0];
+      if (result.errors?.length || snapshot?.oid !== head || !commit) {
+        throw new GitHubApiError("Could not verify preview history at the requested branch head.");
+      }
+      verifySignature(commit);
+    },
     async commit(input) {
       const result = await request(config.graphqlUrl, "POST", { query: COMMIT_MUTATION, variables: { input } });
       if (result.errors?.length) {
@@ -84,16 +132,7 @@ export function createApiClient(config, fetchImpl = globalThis.fetch) {
       }
       const commit = result.data?.createCommitOnBranch?.commit;
       if (!commit) throw new GitHubApiError("GitHub did not return the new preview commit.");
-      validateOid(commit.oid, "preview commit OID");
-      if (
-        commit.signature?.isValid !== true ||
-        commit.signature?.wasSignedByGitHub !== true ||
-        commit.signature?.state !== "VALID"
-      ) {
-        throw new GitHubApiError(
-          `Preview commit ${commit.oid} did not receive a verified GitHub signature; check Enterprise web commit signing.`,
-        );
-      }
+      verifySignature(commit);
       return commit;
     },
   };
@@ -160,6 +199,7 @@ export function buildFileChanges({ pr, action, files, state, pathPrefix = "" }) 
   for (const [file, entry] of desired) {
     validatePath(file);
     const previous = state.files.get(file);
+    if (previous?.mode === "100755" && previous.oid === entry.oid) continue;
     if (previous && previous.mode !== "100644") throw new Error(`Unsupported existing preview file mode: ${file}.`);
     if (previous?.oid !== entry.oid) additions.push({ path: prefix + file, contents: entry.contents });
   }
@@ -171,7 +211,7 @@ export function buildFileChanges({ pr, action, files, state, pathPrefix = "" }) 
       .some((part) => /^pr-[1-9]\d*$/.test(part));
     if (!desired.has(file) && (action === "closed" || !nestedPreview)) deletions.push({ path: prefix + file });
   }
-  if (!state.hasNojekyll) additions.push({ path: ".nojekyll", contents: "" });
+  if (action !== "closed" && !state.hasNojekyll) additions.push({ path: ".nojekyll", contents: "" });
   additions.sort((a, b) => a.path.localeCompare(b.path));
   deletions.sort((a, b) => a.path.localeCompare(b.path));
   return { additions, deletions };
@@ -204,6 +244,8 @@ export async function publishFiles(
     removed ||= config.action === "closed" && state.exists;
     if (config.action === "closed" && !state.exists) return { removed, changed: false, oid: state.head };
     if (!(await beforeCommit())) return { skipped: true, removed: false, changed: false, oid: state.head };
+    // An empty build must never be treated as a request to delete the existing preview.
+    if (config.action !== "closed" && files.size === 0) throw new Error("Cannot publish an empty preview.");
     const fileChanges = buildFileChanges({
       pr: config.pr,
       action: config.action,
@@ -211,6 +253,13 @@ export async function publishFiles(
       state,
       pathPrefix: config.pathPrefix,
     });
+    // A signed commit that only adds the root marker says nothing about the preview files.
+    const previewUnchanged =
+      fileChanges.deletions.length === 0 && fileChanges.additions.every(({ path }) => path === ".nojekyll");
+    if (config.action !== "closed" && previewUnchanged) {
+      const path = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
+      await client.verifyPreview(state.head, path);
+    }
     if (fileChanges.additions.length === 0 && fileChanges.deletions.length === 0) {
       log("No changes to publish.");
 
@@ -233,7 +282,13 @@ export async function publishFiles(
       return { removed, changed: true, oid: commit.oid };
     } catch (error) {
       if (!isStaleHead(error)) throw error;
-      if (attempt === 5) throw new Error("Pages branch kept changing; failed to publish the preview after 5 attempts.");
+      if (attempt === 5) {
+        if (config.action === "closed") {
+          const latest = await readPreviewState(client, config);
+          if (!latest.exists) return { removed, changed: false, oid: latest.head };
+        }
+        throw new Error("Pages branch kept changing; failed to publish the preview after 5 attempts.");
+      }
       log(`Pages branch changed; rebuilding the preview diff (attempt ${attempt + 1}).`);
       await sleep(1000);
     }

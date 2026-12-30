@@ -1387,6 +1387,7 @@ import { pathToFileURL } from "node:url";
 // .internal-tools/static-archive.mjs
 var import_yauzl = __toESM(require_yauzl(), 1);
 import { createHash } from "node:crypto";
+var jsonDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 var DEFAULT_LIMITS = Object.freeze({
   compressedBytes: 128 * 1024 * 1024,
   unpackedBytes: 512 * 1024 * 1024,
@@ -1513,6 +1514,7 @@ async function readStaticArchive(buffer, options2 = {}) {
   boundedSize(buffer.length, limits.compressedBytes, "compressed size");
   const allowedPaths = options2.allowedPaths ? new Set(options2.allowedPaths) : null;
   if (allowedPaths) for (const name of allowedPaths) safeArchivePath(name);
+  const jsonDirectory = options2.jsonPathPrefix ? safeArchivePath(options2.jsonPathPrefix, true) + "/" : "";
   const zip = await openZip(buffer);
   try {
     const entries = await inspectEntries(zip, limits, allowedPaths, options2.allowedPattern);
@@ -1523,9 +1525,9 @@ async function readStaticArchive(buffer, options2 = {}) {
       const content = await readEntry(zip, entry, limits.fileBytes);
       actualBytes += content.length;
       boundedSize(actualBytes, limits.unpackedBytes, "unpacked size");
-      if (options2.jsonOnly || options2.jsonPathPrefix && name.startsWith(options2.jsonPathPrefix)) {
+      if (options2.jsonOnly || jsonDirectory && name.startsWith(jsonDirectory)) {
         try {
-          JSON.parse(content.toString("utf8"));
+          JSON.parse(jsonDecoder.decode(content));
         } catch {
           throw new Error("Artifact contains invalid JSON data");
         }
@@ -1624,6 +1626,27 @@ var COMMIT_MUTATION = `
     }
   }
 `;
+var PREVIEW_HISTORY = `
+  query PreviewHistory($owner: String!, $name: String!, $head: GitObjectID!, $path: String!) {
+    repository(owner: $owner, name: $name) {
+      object(oid: $head) {
+        ... on Commit {
+          oid
+          history(first: 1, path: $path) {
+            nodes {
+              oid
+              signature {
+                isValid
+                wasSignedByGitHub
+                state
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
 var OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 function validatePath(value) {
   if (typeof value !== "string" || !value || value.includes("\0") || value.includes("\\") || value.split("/").some((part) => !part || part === "." || part === "..")) {
@@ -1643,6 +1666,14 @@ var GitHubApiError = class extends Error {
     this.errors = errors;
   }
 };
+function verifySignature(commit) {
+  validateOid(commit.oid, "preview commit OID");
+  if (commit.signature?.isValid !== true || commit.signature?.wasSignedByGitHub !== true || commit.signature?.state !== "VALID") {
+    throw new GitHubApiError(
+      `Preview commit ${commit.oid} did not receive a verified GitHub signature; check Enterprise web commit signing.`
+    );
+  }
+}
 function createApiClient(config, fetchImpl = globalThis.fetch) {
   async function request(url, method, body) {
     const response = await fetchImpl(url, {
@@ -1676,6 +1707,19 @@ function createApiClient(config, fetchImpl = globalThis.fetch) {
   const repository = config.repository.split("/").map(encodeURIComponent).join("/");
   return {
     get: (resource) => request(`${config.apiUrl}/repos/${repository}/${resource}`, "GET"),
+    async verifyPreview(head, path2) {
+      const [owner, name] = config.repository.split("/");
+      const result = await request(config.graphqlUrl, "POST", {
+        query: PREVIEW_HISTORY,
+        variables: { owner, name, head, path: path2 }
+      });
+      const snapshot = result.data?.repository?.object;
+      const commit = snapshot?.history?.nodes?.[0];
+      if (result.errors?.length || snapshot?.oid !== head || !commit) {
+        throw new GitHubApiError("Could not verify preview history at the requested branch head.");
+      }
+      verifySignature(commit);
+    },
     async commit(input) {
       const result = await request(config.graphqlUrl, "POST", { query: COMMIT_MUTATION, variables: { input } });
       if (result.errors?.length) {
@@ -1686,12 +1730,7 @@ function createApiClient(config, fetchImpl = globalThis.fetch) {
       }
       const commit = result.data?.createCommitOnBranch?.commit;
       if (!commit) throw new GitHubApiError("GitHub did not return the new preview commit.");
-      validateOid(commit.oid, "preview commit OID");
-      if (commit.signature?.isValid !== true || commit.signature?.wasSignedByGitHub !== true || commit.signature?.state !== "VALID") {
-        throw new GitHubApiError(
-          `Preview commit ${commit.oid} did not receive a verified GitHub signature; check Enterprise web commit signing.`
-        );
-      }
+      verifySignature(commit);
       return commit;
     }
   };
@@ -1755,6 +1794,7 @@ function buildFileChanges({ pr, action, files, state, pathPrefix = "" }) {
   for (const [file, entry] of desired) {
     validatePath(file);
     const previous = state.files.get(file);
+    if (previous?.mode === "100755" && previous.oid === entry.oid) continue;
     if (previous && previous.mode !== "100644") throw new Error(`Unsupported existing preview file mode: ${file}.`);
     if (previous?.oid !== entry.oid) additions.push({ path: prefix + file, contents: entry.contents });
   }
@@ -1763,7 +1803,7 @@ function buildFileChanges({ pr, action, files, state, pathPrefix = "" }) {
     const nestedPreview = file.split("/").slice(0, -1).some((part) => /^pr-[1-9]\d*$/.test(part));
     if (!desired.has(file) && (action === "closed" || !nestedPreview)) deletions.push({ path: prefix + file });
   }
-  if (!state.hasNojekyll) additions.push({ path: ".nojekyll", contents: "" });
+  if (action !== "closed" && !state.hasNojekyll) additions.push({ path: ".nojekyll", contents: "" });
   additions.sort((a, b) => a.path.localeCompare(b.path));
   deletions.sort((a, b) => a.path.localeCompare(b.path));
   return { additions, deletions };
@@ -1786,6 +1826,7 @@ async function publishFiles(config, files, {
     removed ||= config.action === "closed" && state.exists;
     if (config.action === "closed" && !state.exists) return { removed, changed: false, oid: state.head };
     if (!await beforeCommit()) return { skipped: true, removed: false, changed: false, oid: state.head };
+    if (config.action !== "closed" && files.size === 0) throw new Error("Cannot publish an empty preview.");
     const fileChanges = buildFileChanges({
       pr: config.pr,
       action: config.action,
@@ -1793,6 +1834,11 @@ async function publishFiles(config, files, {
       state,
       pathPrefix: config.pathPrefix
     });
+    const previewUnchanged = fileChanges.deletions.length === 0 && fileChanges.additions.every(({ path: path2 }) => path2 === ".nojekyll");
+    if (config.action !== "closed" && previewUnchanged) {
+      const path2 = [config.pathPrefix, "pr-" + config.pr].filter(Boolean).join("/");
+      await client.verifyPreview(state.head, path2);
+    }
     if (fileChanges.additions.length === 0 && fileChanges.deletions.length === 0) {
       log("No changes to publish.");
       return { removed, changed: false, oid: state.head };
@@ -1810,7 +1856,13 @@ async function publishFiles(config, files, {
       return { removed, changed: true, oid: commit.oid };
     } catch (error) {
       if (!isStaleHead(error)) throw error;
-      if (attempt === 5) throw new Error("Pages branch kept changing; failed to publish the preview after 5 attempts.");
+      if (attempt === 5) {
+        if (config.action === "closed") {
+          const latest = await readPreviewState(client, config);
+          if (!latest.exists) return { removed, changed: false, oid: latest.head };
+        }
+        throw new Error("Pages branch kept changing; failed to publish the preview after 5 attempts.");
+      }
       log(`Pages branch changed; rebuilding the preview diff (attempt ${attempt + 1}).`);
       await sleep(1e3);
     }
@@ -1932,7 +1984,7 @@ async function verifyProducer(config, event, client) {
   if (config.mode === "workflow-run") {
     if (config.eventName !== "workflow_run" || event.workflow_run?.id !== config.runId)
       throw new Error("Worker is not associated with its workflow_run event");
-  } else if (!["schedule", "workflow_dispatch", "push"].includes(config.eventName) || config.currentRunId !== config.runId) {
+  } else if (!["schedule", "workflow_dispatch", "push"].includes(config.eventName) || config.currentRunId !== config.runId || config.eventName === "push" && event?.ref !== "refs/heads/" + config.expectedBranch) {
     throw new Error("Data worker must consume its own trusted scheduled, manual or push run");
   }
   const repo = await client.get("");
@@ -2032,13 +2084,13 @@ async function saveValidatedFiles(files, root) {
   }
   return directory;
 }
-async function upsertComment(config, producer, client, result, files) {
+async function upsertComment(config, producer, client, result, files, beforeWrite) {
   const marker = "<!-- " + config.commentHeader + " -->";
   const prefix = config.pathPrefix ? config.pathPrefix + "/" : "";
   const previewUrl = config.pagesBaseUrl.replace(/\/+$/, "") + "/" + prefix + "pr-" + producer.pr.number + "/";
+  const isClosed = producer.action === "closed";
   let body;
-  if (producer.action === "closed") {
-    if (!result.removed) return;
+  if (isClosed) {
     body = marker + "\n" + config.commentTitle + " was removed because this PR is closed.";
   } else {
     body = marker + "\n" + config.commentTitle + ": " + previewUrl;
@@ -2050,11 +2102,19 @@ async function upsertComment(config, producer, client, result, files) {
   }
   const comments = await client.list("issues/" + producer.pr.number + "/comments");
   const existing = comments.find(
-    (comment) => comment.user?.type === "Bot" && comment.user.login === "github-actions[bot]" && typeof comment.body === "string" && comment.body.includes(marker)
+    (comment) => comment.user?.type === "Bot" && comment.user.login === "github-actions[bot]" && typeof comment.body === "string" && comment.body.split(/\r?\n/, 1)[0] === marker
   );
-  if (existing) await client.request("issues/comments/" + existing.id, "PATCH", { body });
-  else await client.request("issues/" + producer.pr.number + "/comments", "POST", { body });
-  return previewUrl;
+  if (isClosed) {
+    if (!result.removed && !existing) return {};
+    if (existing?.body === body) return { previewUrl };
+  }
+  if (!await beforeWrite()) return { skipped: true };
+  if (existing) {
+    await client.request("issues/comments/" + existing.id, "PATCH", { body });
+  } else {
+    await client.request("issues/" + producer.pr.number + "/comments", "POST", { body });
+  }
+  return { previewUrl };
 }
 async function runTrustedWorker(config, { fetchImpl = globalThis.fetch, event, log = console.log } = {}) {
   const payload = event || JSON.parse(await readFile(config.eventPath, "utf8"));
@@ -2086,7 +2146,8 @@ async function runTrustedWorker(config, { fetchImpl = globalThis.fetch, event, l
   };
   const result = await publishFiles(publication, files, { fetchImpl, log, beforeCommit: stillCurrent });
   if (result.skipped || !await stillCurrent()) return { skipped: true };
-  const previewUrl = await upsertComment(config, producer, client, result, files);
+  const { previewUrl, skipped } = await upsertComment(config, producer, client, result, files, stillCurrent);
+  if (skipped) return { skipped: true };
   if (config.outputFile)
     await appendFile(config.outputFile, "removed=" + result.removed + "\npreview-url=" + (previewUrl || "") + "\n");
   return { ...result, previewUrl };
