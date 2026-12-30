@@ -61,7 +61,7 @@ jobs:
         run: yamllint -c .yamllint.yml -f parsable .
 
       - name: actionlint
-        uses: devops-actions/actionlint@1127887bc5b38beddaafc906b5f293430ef6d255 # v2.0.1
+        uses: devops-actions/actionlint@cfc2958b542af5f77026aa4d70c3ff259041d9c0 # v3.0.0
       - name: REUSE lint
         uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6
       - name: Python unit tests
