@@ -42,7 +42,7 @@ jobs:
           sh .internal-tools/prepare-changelog-commit.sh
 
       - name: Create GitHub Release
-        uses: open-resource-discovery/github-release@c6c82cdb2b5c0076f2f470b9e018504b3e791e1c # main
+        uses: open-resource-discovery/github-release@bba652e43d2644fa5563b13f053c329f266ebc55 # main
         with:
           ci-workflows: "none"
           tag-template: "v<version>"
